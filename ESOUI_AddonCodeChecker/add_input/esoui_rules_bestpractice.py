@@ -3,6 +3,7 @@ CUSTOM_RULES = """
 [zip file contents]
 - There must not be any hidden or system or development IDE files/folders in the zip file, like .github, .vs, .idea, etc. These must be removed before uploading the zip file.
 - The zip file must not contain any executable files or other zip/rar/tar/'archive' files. It may contain pdf documents for explanation, and other .txt files (non-manifest files where the name does not match the addon folder), .md files, but it should not contain any Microsoft Word or RTF files, or images, nor any videos. Only filetypes usualyl allowed are .txt .addon .dds .lua .xml .md and subfolders. Any other filetype should be reported and checked.
+- Do NOT invent or report any rules about .dds texture dimensions or compression during code review; .dds files are already checked statically (height/width divisible by 4, compression DXT5 or DXT3).
 
 [MANIFEST / MANIFEST-LIKE FILES (.addon / .txt / .toc)]
 CRITICAL RULES (Must be followed):
