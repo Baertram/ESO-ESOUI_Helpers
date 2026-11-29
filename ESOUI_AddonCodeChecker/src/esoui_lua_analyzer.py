@@ -941,6 +941,7 @@ def collect_addon_context(extract_dir):
 
         bundled_sub_addons = set()
         manifest_dirs = {}
+        saved_variables_by_dir = defaultdict(set)
         global_tables_by_file = defaultdict(set)
         lua_texts_for_dyn_g = []
         lua_file_total = 0
@@ -971,6 +972,7 @@ def collect_addon_context(extract_dir):
                                     sv_rhs = re.split(r"[#;]", sv_match.group(1), maxsplit=1)[0]
                                     for sv_name in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", sv_rhs):
                                         saved_variables.add(sv_name)
+                                        saved_variables_by_dir[rel_mf_dir].add(sv_name)
                     except Exception:
                         pass
                 if f.lower() == "bindings.xml":
@@ -1025,7 +1027,7 @@ def collect_addon_context(extract_dir):
                                     ):
                                         all_global_tables.add(m_name)
                                         global_tables_by_file[rel_f_norm].add(f"{ln_no}: {m_name}")
-                            elif brace_depth == 0 and block_stack:
+                            elif brace_depth == 0 and block_stack and all(b == "if" for b in block_stack):
                                 for m_inner_tbl in re.finditer(
                                     r'(?<![A-Za-z0-9_.:])(?!local\s)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\{|\1\s*or\s*\{|[A-Za-z_][A-Za-z0-9_.]*\s*:\s*Subclass\s*\()',
                                     code_ln,
@@ -1160,6 +1162,7 @@ def collect_addon_context(extract_dir):
         "root_txt_manifests": root_txt_manifests,
         "bundled_sub_addons": bundled_sub_addons,
         "manifest_dirs": manifest_dirs,
+        "saved_variables_by_dir": {k: set(v) for k, v in saved_variables_by_dir.items()},
         "global_tables_by_file": dict(global_tables_by_file),
         "addon_loaded_state": addon_loaded_state,
     }
@@ -2205,25 +2208,177 @@ def _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_is
         )
 
 
-def _check_lua_deprecated_savedvars(comment_free_lua, raw_lines, lua_issues):
-    """Flags deprecated ZO_SavedVars:NewCharacterNameSettings calls in favor of NewCharacterIdSettings."""
-    pattern = re.compile(r'ZO_SavedVars\s*:\s*NewCharacterNameSettings\b')
-    for idx, line in enumerate(comment_free_lua.splitlines(), 1):
-        if pattern.search(line):
-            orig = raw_lines[idx - 1].strip() if (idx - 1) < len(raw_lines) else ""
+def _resolve_manifest_saved_variables_for_file(file_name, addon_ctx):
+    """Returns the set of SavedVariables declared in the nearest enclosing manifest for file_name."""
+    sv_by_dir = (addon_ctx or {}).get("saved_variables_by_dir") or {}
+    norm_fn = (file_name or "").replace("\\", "/").strip("/")
+    if sv_by_dir and norm_fn:
+        best_dir = None
+        best_svs = None
+        for m_dir, sv_set in sv_by_dir.items():
+            clean_dir = (m_dir or "").replace("\\", "/").strip("/")
+            if not clean_dir:
+                if best_dir is None:
+                    best_dir = ""
+                    best_svs = set(sv_set)
+            elif norm_fn.startswith(clean_dir + "/"):
+                if best_dir is None or len(clean_dir) > len(best_dir):
+                    best_dir = clean_dir
+                    best_svs = set(sv_set)
+        if best_svs is not None:
+            return best_svs
+    return set((addon_ctx or {}).get("saved_variables") or ())
+
+
+def _collect_world_name_aware_symbols(clean_code):
+    """Collects variables, functions, and lookup tables that derive directly or indirectly from GetWorldName()."""
+    aware = {"GetWorldName"}
+    if not clean_code:
+        return aware
+    assign_rx = re.compile(r"(?:^|[;\n])\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=(?!=)\s*([^\r\n;]+)")
+    for _ in range(4):
+        changed = False
+        for m in assign_rx.finditer(clean_code):
+            lhs = m.group(1).strip()
+            rhs = m.group(2).strip()
+            if any(re.search(r"\b" + re.escape(sym) + r"\b", rhs) for sym in aware):
+                if lhs not in aware:
+                    aware.add(lhs)
+                    changed = True
+                short_lhs = lhs.split(".").pop()
+                if short_lhs not in aware:
+                    aware.add(short_lhs)
+                    changed = True
+        if not changed:
+            break
+
+    tbl_rx = re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{")
+    for tm in tbl_rx.finditer(clean_code):
+        t_name = tm.group(1).strip()
+        b_start = tm.end() - 1
+        depth = 0
+        end_b = -1
+        for idx in range(b_start, len(clean_code)):
+            ch = clean_code.__getitem__(idx)
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_b = idx
+                    break
+        if end_b > b_start:
+            body = clean_code[b_start + 1:end_b]
+            if re.search(r"""["'](?:NA|EU|PTS)(?:\s+Megaserver)?["']""", body) or any(
+                re.search(r"\b" + re.escape(sym) + r"\b", body) for sym in aware
+            ):
+                aware.add(t_name)
+                aware.add(t_name.split(".").pop())
+
+    for fn_key, (_, fn_body, _, _) in _extract_all_lua_function_defs(clean_code).items():
+        if any(re.search(r"\b" + re.escape(sym) + r"\b", fn_body) for sym in aware):
+            aware.add(fn_key)
+            aware.add(fn_key.split(".").pop().split(":").pop())
+
+    return aware
+
+def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues):
+    """Validates ZO_SavedVars:New* usage, manifest SavedVariables matching, and server-aware GetWorldName() separation."""
+    clean_code = strip_lua_comments_preserve_lines(content)
+    norm_fn = (file_name or "").replace("\\", "/")
+    manifest_svs = _resolve_manifest_saved_variables_for_file(norm_fn, addon_ctx)
+    owning_stem = _resolve_owning_addon_name(norm_fn, addon_ctx)
+    str_consts = _collect_addon_string_symbols(
+        [(norm_fn, clean_code)],
+        all_global_tables=(addon_ctx or {}).get("all_global_tables"),
+        manifest_stem=owning_stem,
+    )
+    aware_syms = _collect_world_name_aware_symbols(clean_code)
+
+    sv_call_rx = re.compile(r"\bZO_SavedVars\s*:\s*(New[A-Za-z0-9_]*)\s*\(")
+    sv_calls = []
+    for m in sv_call_rx.finditer(clean_code):
+        method_name = m.group(1)
+        args_raw, _ = _extract_balanced_call_args(clean_code, m.end() - 1)
+        args = _split_top_level_lua_args(args_raw) if args_raw is not None else []
+        ln = clean_code.count("\n", 0, m.start()) + 1
+        orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
+        sv_calls.append((ln, method_name, args, orig))
+
+    initialized_sv_tables = set()
+    for ln, method_name, args, orig in sv_calls:
+        if method_name.startswith("NewCharacter") and method_name != "NewCharacterIdSettings":
             lua_issues.append(
-                f"Deprecated SavedVars API at line {idx}: Use 'ZO_SavedVars:NewCharacterIdSettings' instead of 'NewCharacterNameSettings' (--{orig})."
+                f"SavedVariables::Old character names used instead rename-safe character Ids (line {ln}): (-- {orig})"
             )
+
+        if args:
+            first_arg = next(iter(args)).strip()
+            resolved_sv = _resolve_lua_string_expr(first_arg, str_consts)
+            if resolved_sv is not None:
+                initialized_sv_tables.add(resolved_sv)
+                if resolved_sv not in manifest_svs:
+                    lua_issues.append(
+                        f"SavedVariables::SV name does not match manifest (line {ln}): (-- {orig})"
+                    )
+
+        if method_name == "NewAccountWide":
+            args_joined = ", ".join(args)
+            has_server_scope = any(
+                re.search(r"\b" + re.escape(sym) + r"\b", args_joined) for sym in aware_syms
+            )
+            if not has_server_scope:
+                lua_issues.append(
+                    f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
+                )
+
+    if not manifest_svs:
+        return
+
+    has_world_in_file = any(
+        re.search(r"\b" + re.escape(sym) + r"\b", clean_code) for sym in aware_syms
+    )
+    if has_world_in_file:
+        return
+
+    for sv_name in sorted(manifest_svs):
+        if sv_name in initialized_sv_tables:
+            continue
+        esc_sv = re.escape(sv_name)
+        manual_access_rx = re.compile(
+            rf"""(?:\b{esc_sv}\s*(?:\[|\.)|\b_G\s*\[\s*["']{esc_sv}["']\s*\]\s*(?:\[|\.|=))"""
+        )
+        m_acc = manual_access_rx.search(clean_code)
+        if m_acc:
+            ln = clean_code.count("\n", 0, m_acc.start()) + 1
+            orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
+            lua_issues.append(
+                f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
+            )
+
 
 def _build_line_local_scopes(code_only):
     """
     Computes per-line active sets of valid local variables, loop variables,
-    and function parameters in the enclosing lexical scope.
+    and function parameters (including multi-line parameter lists) in the enclosing lexical scope.
     """
     lines = code_only.splitlines()
     active_scopes = [set()]
     line_scopes = []
     block_rx = re.compile(r'\b(function|if|for|while|repeat|do)\b|\b(end|until)\b')
+
+    func_params_by_start_line = defaultdict(list)
+    for m_fn in re.finditer(r'\bfunction(?:\s+[A-Za-z_][A-Za-z0-9_.:]*)?\s*\(', code_only):
+        open_paren_pos = m_fn.end() - 1
+        params_raw, _ = _extract_balanced_call_args(code_only, open_paren_pos)
+        if params_raw is not None:
+            start_ln_idx = code_only.count("\n", 0, m_fn.start())
+            params = {
+                p.strip()
+                for p in params_raw.split(",")
+                if p.strip() and p.strip() not in ("...", "_")
+            }
+            func_params_by_start_line[start_ln_idx].append(params)
 
     multiline_decls_by_end = defaultdict(list)
     for end_i, v_list in _extract_multiline_local_decls(code_only):
@@ -2237,9 +2392,8 @@ def _build_line_local_scopes(code_only):
             if m_lf:
                 active_scopes[-1].add(m_lf.group(1))
 
-        for m_fn in re.finditer(r'\bfunction(?:\s+[A-Za-z_][A-Za-z0-9_.:]*)?\s*\(([^)]*)\)', line):
-            params = {p.strip() for p in m_fn.group(1).split(",") if p.strip() and p.strip() != "..."}
-            active_scopes.append(params)
+        for params in func_params_by_start_line.get(line_idx, ()):
+            active_scopes.append(set(params))
 
         m_for = re.match(r'^for\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s+(?:in|=)\b', stripped)
         if m_for:
@@ -2712,7 +2866,7 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     clean_lines_list = comment_free_lua.splitlines()
 
     move_to_table_hits = []
-    _check_lua_deprecated_savedvars(comment_free_lua, raw_lines, lua_issues)
+    _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_issues)
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_event_filters(content, raw_lines, lua_issues)

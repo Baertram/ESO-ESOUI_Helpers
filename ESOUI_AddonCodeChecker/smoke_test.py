@@ -1907,5 +1907,113 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertIn("[STATUS] PASS", res)
 
 
+    def test_37_saved_variables_checks_and_bbcode_spoilers(self):
+        from src import esoui_ram_index
+        from src.esoui_ai_and_report import _parse_findings_into_report_data, _render_final_bbcode_report
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "HotheadsWeaveHelper")
+            sub_dir = os.path.join(addon_dir, "Libs", "SubLib")
+            os.makedirs(sub_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "HotheadsWeaveHelper.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: HotheadsWeaveHelper\n## SavedVariables: HotheadsWeaveHelper_SV ManualServerlessSV\nCore.lua\nManual.lua\nVectors.lua\n")
+            with open(os.path.join(sub_dir, "SubLib.txt"), "w", encoding="utf-8") as smf:
+                smf.write("## Title: SubLib\n## IsLibrary: true\n## SavedVariables: SubLib_SV\nSubLib.lua\n")
+
+            core_lua = (
+                "local HWH = { DEFAULTS = {} }\n"
+                'local worldTag = GetWorldName():gsub(" Megaserver", "")\n'
+                'HWH.okAccount = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, worldTag, HWH.DEFAULTS)\n'
+                'HWH.badAccount = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, nil, HWH.DEFAULTS)\n'
+                'HWH.badChar = ZO_SavedVars:NewCharacterNameSettings("WrongManifest_SV", 1, nil, HWH.DEFAULTS)\n'
+                "EVENT_MANAGER:RegisterForEvent('HWH', EVENT_COMBAT_EVENT,\n"
+                "    function(_, res, err, aName,\n"
+                "             tType, hVal)\n"
+                "        aName = tostring(aName)\n"
+                "    end\n"
+                ")\n"
+            )
+            manual_lua = (
+                "local function OnLoaded(_, name)\n"
+                '    if name ~= "HotheadsWeaveHelper" then return end\n'
+                "    ManualServerlessSV = ManualServerlessSV or {}\n"
+                "    ManualServerlessSV.Default = {}\n"
+                "end\n"
+            )
+            vectors_lua = (
+                "local Util = HotheadsWeaveHelper\n"
+                "Util.Vectors = {}\n"
+                "function Util.Vectors.add(m1, m2)\n"
+                "    m3 = {}\n"
+                "    return m2\n"
+                "end\n"
+                "function Util.Vectors.mult(m1, f)\n"
+                "    m2 = {}\n"
+                "    return m2\n"
+                "end\n"
+            )
+            sub_lua = (
+                "local S = {}\n"
+                'S.sv = ZO_SavedVars:NewAccountWide("SubLib_SV", 1, GetWorldName(), {})\n'
+            )
+            with open(os.path.join(addon_dir, "Core.lua"), "w", encoding="utf-8") as f1:
+                f1.write(core_lua)
+            with open(os.path.join(addon_dir, "Manual.lua"), "w", encoding="utf-8") as f2:
+                f2.write(manual_lua)
+            with open(os.path.join(addon_dir, "Vectors.lua"), "w", encoding="utf-8") as f3:
+                f3.write(vectors_lua)
+            with open(os.path.join(sub_dir, "SubLib.lua"), "w", encoding="utf-8") as f4:
+                f4.write(sub_lua)
+
+            ctx = collect_addon_context(tmp_dir)
+            self.assertNotIn("m2", ctx.get("all_global_tables"))
+            self.assertNotIn("m3", ctx.get("all_global_tables"))
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_core = analyze_lua_file("HotheadsWeaveHelper/Core.lua", core_lua, tmp_dir, ctx)
+                res_manual = analyze_lua_file("HotheadsWeaveHelper/Manual.lua", manual_lua, tmp_dir, ctx)
+                res_vectors = analyze_lua_file("HotheadsWeaveHelper/Vectors.lua", vectors_lua, tmp_dir, ctx)
+                res_sub = analyze_lua_file("HotheadsWeaveHelper/Libs/SubLib/SubLib.lua", sub_lua, tmp_dir, ctx)
+
+            self.assertIn("SavedVariables::Old character names used instead rename-safe character Ids (line 5)", res_core)
+            self.assertIn("SavedVariables::SV name does not match manifest (line 5)", res_core)
+            self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_core)
+            self.assertNotIn("(line 3)", res_core)
+            self.assertNotIn("aName", res_core)
+            self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_manual)
+            self.assertIn("Global Variable Pollution (missing 'local' for 'm3') (line 4)", res_vectors)
+            self.assertIn("Global Variable Pollution (missing 'local' for 'm2') (line 8)", res_vectors)
+            self.assertNotIn("SavedVariables::", res_sub)
+
+            report_data = {
+                "zip_all_entries": ["HotheadsWeaveHelper/", "HotheadsWeaveHelper/HotheadsWeaveHelper.txt"],
+                "zip_flagged_paths": set(),
+                "zip_manifest_paths": {"HotheadsWeaveHelper/HotheadsWeaveHelper.txt"},
+                "zip_tree_bbcode": "",
+                "zip_violations": [],
+                "critical": {"manifest": defaultdict(list), "lua": defaultdict(list), "xml": defaultdict(list)},
+                "best_practices": defaultdict(list),
+            }
+            _parse_findings_into_report_data("HotheadsWeaveHelper/Core.lua", "lua", res_core, report_data)
+            _parse_findings_into_report_data("HotheadsWeaveHelper/Manual.lua", "lua", res_manual, report_data)
+
+            with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".txt", encoding="utf-8") as tf:
+                tmp_rep = tf.name
+            try:
+                _render_final_bbcode_report(tmp_rep, "HotheadsWeaveHelper.zip", "2026-11-29 08:58:00 PM", report_data)
+                with open(tmp_rep, "r", encoding="utf-8") as rf:
+                    rendered = rf.read()
+                self.assertIn("[u][b]SavedVariables[/b][/u]", rendered)
+                self.assertIn("[u]Old character names used instead rename-safe character Ids[/u]", rendered)
+                self.assertIn("[u]SV name does not match manifest[/u]", rendered)
+                self.assertIn("[u]SV overwrites accross servers (maybe intended?)[/u]", rendered)
+                self.assertIn('[spoiler][SIZE="2"][u][b]\\Core.lua[/b][/u]\n  4: HWH.badAccount', rendered)
+            finally:
+                if os.path.exists(tmp_rep):
+                    os.remove(tmp_rep)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

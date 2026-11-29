@@ -980,6 +980,19 @@ def _parse_findings_into_report_data(rel_path, category, raw_result, report_data
                 report_data.setdefault("lgb_conflicts", []).append((rel_norm, line_no, desc_txt))
                 continue
 
+            sv_cat_m = re.match(
+                r"^SavedVariables::(.+?)\s*\(line\s+(\d+)\)\s*:\s*\((.+)\)\s*$",
+                item_text,
+            )
+            if sv_cat_m:
+                sub_hdr = sv_cat_m.group(1).strip()
+                line_no = int(sv_cat_m.group(2))
+                raw_c = sv_cat_m.group(3).strip()
+                code_snip = re.sub(r"^--\s*", "", raw_c)
+                sv_bucket = report_data.setdefault("saved_variables_issues", defaultdict(lambda: defaultdict(list)))
+                sv_bucket[sub_hdr][rel_norm].append((line_no, code_snip))
+                continue
+
             pollution_m = re.match(
                 r"^Global Variable Pollution\s*\(missing 'local' for '([^']+)'\)\s*\(line\s+(\d+)\)\s*:\s*\((.+)\)\s*$",
                 item_text,
@@ -1307,6 +1320,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
     pollution_entries = report_data.get("global_var_pollution") or []
     func_pollution_entries = report_data.get("global_func_pollution") or []
     non_unique_global_entries = report_data.get("non_unique_globals") or []
+    sv_issues_map = report_data.get("saved_variables_issues") or {}
     lgb_entries = report_data.get("lgb_conflicts") or []
     zip_mf_folder_errors = report_data.get("zip_manifest_folder_errors") or []
     has_crit = (
@@ -1315,6 +1329,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
         or bool(pollution_entries)
         or bool(func_pollution_entries)
         or bool(non_unique_global_entries)
+        or bool(sv_issues_map)
         or bool(lgb_entries)
         or any(bool(v) for v in report_data["critical"].values())
     )
@@ -1345,9 +1360,10 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
             has_cat_pollution = (cat_key == "lua" and bool(pollution_entries))
             has_cat_func_pollution = (cat_key == "lua" and bool(func_pollution_entries))
             has_cat_non_unique_g = (cat_key == "lua" and bool(non_unique_global_entries))
+            has_cat_sv = (cat_key == "lua" and bool(sv_issues_map))
             has_cat_lgb = (cat_key == "manifest" and bool(lgb_entries))
             has_cat_zip_mf = (cat_key == "manifest" and bool(zip_mf_folder_errors))
-            if not rules_map and not has_cat_pollution and not has_cat_func_pollution and not has_cat_non_unique_g and not has_cat_lgb and not has_cat_zip_mf:
+            if not rules_map and not has_cat_pollution and not has_cat_func_pollution and not has_cat_non_unique_g and not has_cat_sv and not has_cat_lgb and not has_cat_zip_mf:
                 continue
             out.append("")
             out.append(f'{lb}b{rb}{lb}FONT="Book Antiqua"{rb}{cat_label}{lb}/FONT{rb}{lb}/b{rb}')
@@ -1391,6 +1407,32 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
                 spoiler_body = "\n".join(spoiler_lines)
                 out.append(f'{lb}*{rb} {lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}')
                 out.append(f"{lb}/list{rb}")
+            if has_cat_sv:
+                out.append(f"{lb}u{rb}{lb}b{rb}SavedVariables{lb}/b{rb}{lb}/u{rb}")
+                sv_sub_order = [
+                    "Old character names used instead rename-safe character Ids",
+                    "SV name does not match manifest",
+                    "SV overwrites accross servers (maybe intended?)",
+                ]
+                all_sv_subs = list(sv_sub_order)
+                for k_sub in sv_issues_map.keys():
+                    if k_sub not in all_sv_subs:
+                        all_sv_subs.append(k_sub)
+                for sub_title in all_sv_subs:
+                    files_dict = sv_issues_map.get(sub_title)
+                    if not files_dict:
+                        continue
+                    out.append(f"{lb}u{rb}{sub_title}{lb}/u{rb}")
+                    spoiler_blocks = []
+                    for f_path in sorted(files_dict.keys(), key=lambda x: x.lower()):
+                        short_fp = _strip_addon_root_prefix(f_path)
+                        f_lines = [f"{lb}u{rb}{lb}b{rb}{short_fp}{lb}/b{rb}{lb}/u{rb}"]
+                        for ln_no, code_txt in sorted(files_dict[f_path], key=lambda it: it):
+                            f_lines.append(f"  {ln_no}: {code_txt}".rstrip())
+                        spoiler_blocks.append("\n".join(f_lines))
+                    spoiler_body = "\n\n".join(spoiler_blocks)
+                    out.append(f'{lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}')
+
             if has_cat_func_pollution:
                 out.append(f"{lb}u{rb}Global Function Pollution (leaked into _G): Keep local or attach to your single addon table{lb}/u{rb}")
                 out.append(f"{lb}list{rb}")
@@ -2098,6 +2140,11 @@ def _count_report_findings(report_data):
         + len(report_data.get("global_var_pollution") or ())
         + len(report_data.get("global_func_pollution") or ())
         + len(report_data.get("non_unique_globals") or ())
+        + sum(
+            len(hits)
+            for files_map in (report_data.get("saved_variables_issues") or {}).values()
+            for hits in files_map.values()
+        )
     )
 
     bp_map = report_data.get("best_practices") or {}
@@ -2333,6 +2380,9 @@ def process_addon(
         all_flagged.add(f_path)
     for f_path, _, _ in report_data.get("non_unique_globals") or []:
         all_flagged.add(f_path)
+    for files_map in (report_data.get("saved_variables_issues") or {}).values():
+        for f_path in files_map.keys():
+            all_flagged.add(f_path)
     for f_path, _, _ in report_data.get("lgb_conflicts") or []:
         all_flagged.add(f_path)
     for cat_rules in report_data["critical"].values():
