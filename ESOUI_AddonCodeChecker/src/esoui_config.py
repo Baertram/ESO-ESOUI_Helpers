@@ -114,6 +114,71 @@ def extract_addon_anchor_tokens(raw_name):
                 anchors.add(p_no_digits)
     return anchors
 
+
+def _split_identifier_words(raw_name):
+    """Splits an identifier or title on delimiters and CamelCase boundaries into lowercase word parts."""
+    if not raw_name:
+        return list()
+    clean = re.sub(r"\|c[0-9a-fA-F]{6}|\|r", "", str(raw_name))
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", clean)
+    camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel_split)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", camel_split) if w]
+
+
+def _is_acronym_of_words(acronym_norm, words):
+    """Returns True if acronym_norm (>= 4 chars) can be formed from ordered prefixes/initials of words."""
+    if not acronym_norm or len(acronym_norm) < 4 or len(words) < 2:
+        return False
+    total_chars = sum(len(w) for w in words)
+    if len(acronym_norm) >= total_chars:
+        return False
+
+    def _dfs(word_idx, pos, used_words):
+        if pos == len(acronym_norm):
+            return used_words >= 2
+        if word_idx >= len(words):
+            return False
+        if _dfs(word_idx + 1, pos, used_words):
+            return True
+        w = words.__getitem__(word_idx)
+        max_take = min(len(w), len(acronym_norm) - pos)
+        for take in range(1, max_take + 1):
+            if w[:take] == acronym_norm[pos:pos + take]:
+                if _dfs(word_idx + 1, pos + take, used_words + 1):
+                    return True
+        return False
+
+    return _dfs(0, 0, 0)
+
+
+def matches_addon_acronym_or_anchor(candidate_name, reference_names):
+    """
+    Returns True if candidate_name matches any reference_name via:
+      - distinctive anchor substring (>= 4 chars), OR
+      - CamelCase/word acronym expansion in either direction (e.g. 'ALTHI' <-> 'ALTHarvestItems').
+    """
+    if not candidate_name or not reference_names:
+        return False
+    norm_cand = re.sub(r"[^a-z0-9]", "", str(candidate_name).lower())
+    if not norm_cand:
+        return False
+
+    cand_words = _split_identifier_words(candidate_name)
+    for ref in reference_names:
+        if not ref:
+            continue
+        for anc in extract_addon_anchor_tokens(ref):
+            if anc in norm_cand:
+                return True
+        norm_ref = re.sub(r"[^a-z0-9]", "", str(ref).lower())
+        if len(norm_cand) >= 4 and norm_cand in norm_ref:
+            return True
+        ref_words = _split_identifier_words(ref)
+        if _is_acronym_of_words(norm_ref, cand_words) or _is_acronym_of_words(norm_cand, ref_words):
+            return True
+    return False
+
+
 # Function names (e.g. 'GetLibAddonMenu' or 'LibCodesCommonCode.GetLibAddonMenu') where legacy LibStub checks are allowed
 LIBSTUB_EXCLUDED_FUNCTIONS = {
     "GetLibAddonMenu",

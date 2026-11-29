@@ -2105,7 +2105,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
             "dynamic_globals": set(),
             "saved_variables": set(),
             "root_addon_manifests": ["AltHarvestItems.txt"],
-            "root_txt_manifests": [],
+            "root_txt_manifests": list(),
         }
         with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
             "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
@@ -2163,6 +2163,42 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("ALTHARVESTITEMS_QUANTITY", res_de)
             self.assertNotIn("ALTHARVESTITEMS_DYNAMIC_CAT_TITLE", res_de)
             self.assertIn("[STATUS] PASS", res_de)
+
+
+    def test_42_acronym_manifest_name_matches_expanded_global_table(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "ALTHI")
+            os.makedirs(addon_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "ALTHI.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: ALT Harvest Items\n## APIVersion: 101051\nALTHI.lua\nCatalog.lua\n")
+
+            main_lua = (
+                "ALTHarvestItems = ALTHarvestItems or {}\n"
+                "local A = ALTHarvestItems\n"
+            )
+            cat_lua = (
+                "ALTHarvestItems = ALTHarvestItems or {}\n"
+                "local A = ALTHarvestItems\n"
+            )
+            with open(os.path.join(addon_dir, "ALTHI.lua"), "w", encoding="utf-8") as f1:
+                f1.write(main_lua)
+            with open(os.path.join(addon_dir, "Catalog.lua"), "w", encoding="utf-8") as f2:
+                f2.write(cat_lua)
+
+            ctx = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res1 = analyze_lua_file("ALTHI/ALTHI.lua", main_lua, tmp_dir, ctx)
+                res2 = analyze_lua_file("ALTHI/Catalog.lua", cat_lua, tmp_dir, ctx)
+
+            self.assertNotIn("Non-unique / too short global variable", res1)
+            self.assertNotIn("Non-unique / too short global variable", res2)
+            self.assertIn("[STATUS] PASS", res1)
+            self.assertIn("[STATUS] PASS", res2)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from src.esoui_config import (
     GENERIC_SV_SUFFIXES,
     NON_LANG_TWO_LETTER_STEMS,
     extract_addon_anchor_tokens,
+    matches_addon_acronym_or_anchor,
     resolve_config_file_path,
 )
 
@@ -72,17 +73,14 @@ def _is_unique_addon_identifier(ident_name, addon_ctx=None, fallback_stem=None):
     if fallback_stem:
         anchors.add(fallback_stem)
     if addon_ctx:
-        for mf in (addon_ctx.get("root_addon_manifests") or []) + (addon_ctx.get("root_txt_manifests") or []):
+        anchors.update(addon_ctx.get("manifest_titles") or ())
+        for mf in (addon_ctx.get("root_addon_manifests") or list()) + (addon_ctx.get("root_txt_manifests") or list()):
             anchors.add(os.path.splitext(os.path.basename(mf)).__getitem__(0))
         for gt in (addon_ctx.get("all_global_tables") or ()):
             if len(gt) >= 6:
                 anchors.add(gt)
 
-    norm_anchors = set()
-    for anc in anchors:
-        norm_anchors.update(extract_addon_anchor_tokens(anc))
-
-    if any(anc in norm_id for anc in norm_anchors):
+    if matches_addon_acronym_or_anchor(ident_name, anchors):
         return True
 
     stripped_core = norm_id

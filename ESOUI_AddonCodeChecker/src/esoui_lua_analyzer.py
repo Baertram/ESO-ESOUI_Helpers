@@ -45,6 +45,7 @@ from src.esoui_config import (
     WIKI_EVENT_FILTERS_FILE,
     WIKI_LGB_IDS_TXT_FILE,
     extract_addon_anchor_tokens,
+    matches_addon_acronym_or_anchor,
     print_wrapped_tree_item,
     resolve_config_file_path,
 )
@@ -954,8 +955,9 @@ def collect_addon_context(extract_dir):
     dynamic_globals = set()
     dynamic_global_prefixes = set()
     saved_variables = set()
-    root_addon_manifests = []
-    root_txt_manifests = []
+    root_addon_manifests = list()
+    root_txt_manifests = list()
+    manifest_titles = set()
 
     if extract_dir and os.path.exists(extract_dir):
         top_entries = os.listdir(extract_dir)
@@ -1012,6 +1014,11 @@ def collect_addon_context(extract_dir):
                         with open(full_path, "r", encoding="utf-8", errors="ignore") as sub_mf:
                             sub_text = sub_mf.read()
                         if re.search(r"^\s*##\s*(?:Title|AddOnVersion)\s*:", sub_text, flags=re.MULTILINE | re.IGNORECASE):
+                            m_title_hdr = re.search(r"^\s*##\s*Title\s*:\s*(.+)$", sub_text, flags=re.MULTILINE | re.IGNORECASE)
+                            if m_title_hdr:
+                                clean_t = re.sub(r"\|c[0-9a-fA-F]{6}|\|r", "", m_title_hdr.group(1)).strip()
+                                if clean_t:
+                                    manifest_titles.add(clean_t)
                             mf_stem_exact = os.path.splitext(f).__getitem__(0)
                             bundled_sub_addons.add(mf_stem_exact.lower())
                             rel_mf_dir = os.path.relpath(root, extract_dir).replace("\\", "/").strip("/")
@@ -1228,6 +1235,7 @@ def collect_addon_context(extract_dir):
         "saved_variables": saved_variables,
         "root_addon_manifests": root_addon_manifests,
         "root_txt_manifests": root_txt_manifests,
+        "manifest_titles": manifest_titles,
         "bundled_sub_addons": bundled_sub_addons,
         "manifest_dirs": manifest_dirs,
         "saved_variables_by_dir": {k: set(v) for k, v in saved_variables_by_dir.items()},
@@ -1237,9 +1245,9 @@ def collect_addon_context(extract_dir):
 
 
 def _extract_multiline_local_decls(code_only):
-    """Extracts (end_line_idx, [var_names]) for single-line, semicolon-chained, and multi-line 'local a,\n b = ...' declarations."""
+    """Extracts (end_line_idx, var_names_list) for single-line, semicolon-chained, and multi-line local declarations."""
     lines = code_only.splitlines()
-    results = []
+    results = list()
     idx = 0
     total = len(lines)
     start_rx = re.compile(r'\blocal\s+(?!function\b)')
@@ -1251,7 +1259,7 @@ def _extract_multiline_local_decls(code_only):
             continue
         max_cur_idx = idx
         for m in matches:
-            collected_parts = []
+            collected_parts = list()
             cur_idx = idx
             first_rhs = line_str[m.end():]
             while cur_idx < total:
@@ -2784,16 +2792,16 @@ def _check_lua_global_tables_and_locals(comment_free_lua, raw_lines, clean_lines
                     tbl_in_loop_hdr = False
                 tbl_block_depth -= 1
 
-    addon_anchors = set()
-    for mf in (addon_ctx.get("root_addon_manifests") or []) + (addon_ctx.get("root_txt_manifests") or []):
-        addon_anchors.update(extract_addon_anchor_tokens(os.path.splitext(os.path.basename(mf)).__getitem__(0)))
+    addon_ref_names = set(addon_ctx.get("manifest_titles") or ())
+    for mf in (addon_ctx.get("root_addon_manifests") or list()) + (addon_ctx.get("root_txt_manifests") or list()):
+        addon_ref_names.add(os.path.splitext(os.path.basename(mf)).__getitem__(0))
     if file_name:
         owning_stem = _resolve_owning_addon_name(file_name, addon_ctx)
         if owning_stem:
-            addon_anchors.update(extract_addon_anchor_tokens(owning_stem))
-        if not addon_anchors:
+            addon_ref_names.add(owning_stem)
+        if not addon_ref_names:
             first_seg = next(iter(file_name.replace("\\", "/").split("/")), "")
-            addon_anchors.update(extract_addon_anchor_tokens(os.path.splitext(first_seg).__getitem__(0)))
+            addon_ref_names.add(os.path.splitext(first_seg).__getitem__(0))
 
     aliased_globals_in_file = set()
     polluted_globals_in_file = set()
@@ -2811,7 +2819,7 @@ def _check_lua_global_tables_and_locals(comment_free_lua, raw_lines, clean_lines
                 break
 
         norm_gt = re.sub(r"[^a-z0-9]", "", g_table.lower())
-        has_addon_anchor = (not addon_anchors) or any(anc in norm_gt for anc in addon_anchors)
+        has_addon_anchor = (not addon_ref_names) or matches_addon_acronym_or_anchor(g_table, addon_ref_names)
         if len(g_table) < 6 or len(norm_gt) < 6 or not has_addon_anchor:
             lua_issues.append(
                 f"Non-unique / too short global variable '{g_table}' (line {def_ln}): (-- {orig_def})"
@@ -3003,7 +3011,7 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     blessed_keywords = {str(addon_main_namespace)} | addon_ctx["all_global_tables"] | addon_ctx.get("dynamic_globals", set())
     dyn_prefixes = tuple(sorted(addon_ctx.get("dynamic_global_prefixes") or ()))
 
-    candidate_unknowns = []
+    candidate_unknowns = list()
     cross_ref_start = datetime.now()
     for word in words_to_check:
         if word not in ESOUI_RAM_DICTIONARY and word not in blessed_keywords:
