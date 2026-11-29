@@ -148,7 +148,30 @@ def _resolve_repeat_command(clean_cmd, history_state):
     return None, f"Invalid 'repeat' syntax '{clean_cmd}'. Supported: 'repeat', 'repeat dl', 'repeat search'."
 
 
+def _confirm_duplicate_completed_check(normalized_target, last_completed_target, force_flag):
+    """
+    Asks for Y/N confirmation if the user repeats the exact same check command immediately
+    after a completed report, and upgrades force_flag=True when confirmed with 'y'.
+    Returns (should_proceed, effective_force_flag).
+    """
+    if force_flag or not last_completed_target:
+        return True, force_flag
+    if normalized_target.strip().lower() != last_completed_target.strip().lower():
+        return True, force_flag
+    print(
+        f"{C.YELLOW}[DUPLICATE CHECK]{C.RESET} '{C.WHITE}{normalized_target}{C.RESET}' was already checked "
+        f"and a report was generated right before."
+    )
+    ans = read_cli_input_with_esc("Was this intentional? Run again with FORCE re-download? (y/n): ").strip().lower()
+    if ans in ("y", "yes"):
+        print(f"{C.CYAN}-> Re-running '{C.WHITE}{normalized_target}{C.CYAN}' with FORCE enabled...{C.RESET}")
+        return True, True
+    print(f"{C.CYAN}-> Duplicate check cancelled.{C.RESET}\n")
+    return False, force_flag
+
+
 def main_cli():
+
     """
     Runs the interactive CLI loop for ZIP archives, ESOUI URLs, TXT batch lists,
     'dl', 'last', 'search', 'repeat', 'bpglobal', and 'clear' commands.
@@ -173,6 +196,7 @@ def main_cli():
 
     # Load persisted 'repeat' command targets across terminal sessions
     cmd_history = _load_cmd_history()
+    last_completed_target = None
 
     cli_args = [a.strip() for a in sys.argv[1:] if a.strip() and not a.strip().startswith("--")]
     queued_cli_inputs = []
@@ -234,6 +258,11 @@ def main_cli():
             display_rep = f"force {raw_unstripped}" if force_flag else raw_unstripped
             print(f"{C.CYAN}-> Repeating command:{C.RESET} {C.WHITE}{display_rep}{C.RESET}")
 
+        normalized_target = re.sub(r'\s+', ' ', clean).strip()
+        proceed, force_flag = _confirm_duplicate_completed_check(normalized_target, last_completed_target, force_flag)
+        if not proceed:
+            continue
+
         executed_full_cmd = f"force {clean}" if force_flag else clean
 
         if re.match(r'^last(?:\s+.*)?$', clean, flags=re.IGNORECASE):
@@ -245,6 +274,7 @@ def main_cli():
                 cmd_history["last_any"] = executed_full_cmd
                 _save_cmd_history(cmd_history)
                 process_latest_filelist_in_chunks(selected_ranks, spec_part, force_download=force_flag)
+                last_completed_target = normalized_target
             continue
 
         if re.match(r'^search(?:\s+.*)?$', clean, flags=re.IGNORECASE) and not os.path.exists(clean):
@@ -252,6 +282,7 @@ def main_cli():
             cmd_history["last_any"] = executed_full_cmd
             _save_cmd_history(cmd_history)
             handle_search_command(clean[6:].strip(), force_download=force_flag)
+            last_completed_target = normalized_target
             continue
 
         if re.match(r'^dl(?:\s*.*)?$', clean, flags=re.IGNORECASE) and not os.path.exists(clean):
@@ -273,6 +304,8 @@ def main_cli():
                     if zip_path and zip_name:
                         process_addon(zip_path, zip_name, known_addon_id=addon_id, summary_collector=dl_summaries)
                 print_multi_addon_summary(dl_summaries)
+                if dl_summaries:
+                    last_completed_target = normalized_target
             continue
 
         multi_drop_paths = _parse_multi_drop_paths(raw_unstripped)
@@ -281,16 +314,20 @@ def main_cli():
             cmd_history["last_any"] = f"force {normalized_cmd}" if force_flag else normalized_cmd
             _save_cmd_history(cmd_history)
             _process_multi_drop_targets(multi_drop_paths, force_flag=force_flag)
+            last_completed_target = re.sub(r'\s+', ' ', normalized_cmd).strip()
         elif os.path.exists(clean) and clean.lower().endswith(".txt"):
             cmd_history["last_any"] = executed_full_cmd
             _save_cmd_history(cmd_history)
             _run_txt_batch_file(clean)
+            last_completed_target = normalized_target
         else:
             zip_path, zip_name = handle_input(clean, force_download=force_flag)
             if zip_path and zip_name:
                 cmd_history["last_any"] = executed_full_cmd
                 _save_cmd_history(cmd_history)
-                process_addon(zip_path, zip_name) 
+                process_addon(zip_path, zip_name)
+                last_completed_target = normalized_target
+
 
 
 def _run_txt_batch_file(txt_path):

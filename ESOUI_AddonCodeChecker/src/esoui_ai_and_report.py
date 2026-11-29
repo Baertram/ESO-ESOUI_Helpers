@@ -1096,6 +1096,19 @@ def _parse_findings_into_report_data(rel_path, category, raw_result, report_data
         elif section == "bp":
             if s.startswith("- "):
                 bp_header = s[2:].strip()
+                sv_bp_m = re.match(
+                    r"^SavedVariables::(.+?)\s*\(line\s+(\d+)\)\s*:\s*\((.+)\)\s*$",
+                    bp_header,
+                )
+                if sv_bp_m:
+                    sub_hdr = sv_bp_m.group(1).strip()
+                    line_no = int(sv_bp_m.group(2))
+                    raw_c = sv_bp_m.group(3).strip()
+                    code_snip = re.sub(r"^--\s*", "", raw_c)
+                    sv_bp_bucket = report_data.setdefault("saved_variables_bp", defaultdict(lambda: defaultdict(list)))
+                    sv_bp_bucket[sub_hdr][rel_norm].append((line_no, code_snip))
+                    report_data["_last_bp_rule"] = None
+                    continue
                 if bp_header.startswith("Hardcoded language files - Use dynamic $(language):"):
                     raw_files = bp_header.split(":", 1).__getitem__(1).strip()
                     for lf_item in raw_files.split(","):
@@ -1338,11 +1351,13 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
     missing_addon_refs = report_data.get("missing_local_addon_ref") or {}
     hardcoded_lang_files = report_data.get("hardcoded_lang_files") or []
     dds_comp_grouped = report_data.get("dds_compression_grouped") or {}
+    sv_bp_map = report_data.get("saved_variables_bp") or {}
     has_bp = (
         bool(report_data["best_practices"])
         or bool(missing_addon_refs)
         or bool(hardcoded_lang_files)
         or bool(dds_comp_grouped)
+        or bool(sv_bp_map)
         or (include_multi_globals and bool(report_data.get("bp_grouped_globals")))
     )
     if has_crit:
@@ -1591,6 +1606,24 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
     if has_bp:
         out.append("")
         out.append(f'{lb}SIZE="4"{rb}{lb}b{rb}{lb}u{rb}{lb}color="DarkOrange"{rb}{lb}FONT="Impact"{rb}Best practices{lb}/FONT{rb}{lb}/color{rb}{lb}/u{rb}{lb}/b{rb}{lb}/SIZE{rb}')
+
+        if sv_bp_map:
+            out.append("")
+            out.append(f"{lb}u{rb}{lb}b{rb}SavedVariables{lb}/b{rb}{lb}/u{rb}")
+            for sub_title in sorted(sv_bp_map.keys(), key=lambda x: x.lower()):
+                files_dict = sv_bp_map.get(sub_title)
+                if not files_dict:
+                    continue
+                out.append(f"{lb}u{rb}{sub_title}{lb}/u{rb}")
+                spoiler_blocks = []
+                for f_path in sorted(files_dict.keys(), key=lambda x: x.lower()):
+                    short_fp = _strip_addon_root_prefix(f_path)
+                    f_lines = [f"{lb}u{rb}{lb}b{rb}{short_fp}{lb}/b{rb}{lb}/u{rb}"]
+                    for ln_no, code_txt in sorted(files_dict[f_path], key=lambda it: it):
+                        f_lines.append(f"  {ln_no}: {code_txt}".rstrip())
+                    spoiler_blocks.append("\n".join(f_lines))
+                spoiler_body = "\n\n".join(spoiler_blocks)
+                out.append(f'{lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}')
 
         if hardcoded_lang_files:
             out.append(f"{lb}u{rb}Hardcoded language files - Use dynamic $(language){lb}/u{rb}")
@@ -2150,10 +2183,12 @@ def _count_report_findings(report_data):
     bp_map = report_data.get("best_practices") or {}
     missing_refs = report_data.get("missing_local_addon_ref") or {}
     dds_comp_map = report_data.get("dds_compression_grouped") or {}
+    sv_bp_count_map = report_data.get("saved_variables_bp") or {}
     bp_count = (
         sum(len(entries) for entries in bp_map.values())
         + sum(len(entries) for entries in missing_refs.values())
         + sum(len(entries) for entries in dds_comp_map.values())
+        + sum(len(hits) for files_map in sv_bp_count_map.values() for hits in files_map.values())
         + len(report_data.get("hardcoded_lang_files") or ())
         + len(report_data.get("unverified_globals") or ())
     )

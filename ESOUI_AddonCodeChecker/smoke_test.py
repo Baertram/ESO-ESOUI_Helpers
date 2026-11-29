@@ -2008,11 +2008,26 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 self.assertIn("[u][b]SavedVariables[/b][/u]", rendered)
                 self.assertIn("[u]Old character names used instead rename-safe character Ids[/u]", rendered)
                 self.assertIn("[u]SV name does not match manifest[/u]", rendered)
+                self.assertIn('[FONT="Impact"]Best practices[/FONT]', rendered)
                 self.assertIn("[u]SV overwrites accross servers (maybe intended?)[/u]", rendered)
                 self.assertIn('[spoiler][SIZE="2"][u][b]\\Core.lua[/b][/u]\n  4: HWH.badAccount', rendered)
+                self.assertGreater(rendered.index("SV overwrites accross servers (maybe intended?)"), rendered.index("Best practices"))
             finally:
                 if os.path.exists(tmp_rep):
                     os.remove(tmp_rep)
+
+    def test_38_duplicate_completed_check_prompts_and_forces(self):
+        import esoui_codecheck
+
+        with patch("esoui_codecheck.read_cli_input_with_esc", return_value="n"):
+            ok_no, force_no = esoui_codecheck._confirm_duplicate_completed_check("last 2", "last 2", False)
+        self.assertFalse(ok_no)
+        self.assertFalse(force_no)
+
+        with patch("esoui_codecheck.read_cli_input_with_esc", return_value="y"):
+            ok_yes, force_yes = esoui_codecheck._confirm_duplicate_completed_check("last 2", "last 2", False)
+        self.assertTrue(ok_yes)
+        self.assertTrue(force_yes)
 
 
 if __name__ == "__main__":

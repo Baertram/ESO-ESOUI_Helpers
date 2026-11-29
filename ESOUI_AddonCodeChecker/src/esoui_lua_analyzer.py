@@ -2282,7 +2282,7 @@ def _collect_world_name_aware_symbols(clean_code):
 
     return aware
 
-def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues):
+def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, lua_suggestions):
     """Validates ZO_SavedVars:New* usage, manifest SavedVariables matching, and server-aware GetWorldName() separation."""
     clean_code = strip_lua_comments_preserve_lines(content)
     norm_fn = (file_name or "").replace("\\", "/")
@@ -2328,7 +2328,7 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
                 re.search(r"\b" + re.escape(sym) + r"\b", args_joined) for sym in aware_syms
             )
             if not has_server_scope:
-                lua_issues.append(
+                lua_suggestions.append(
                     f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
                 )
 
@@ -2352,7 +2352,7 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
         if m_acc:
             ln = clean_code.count("\n", 0, m_acc.start()) + 1
             orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
-            lua_issues.append(
+            lua_suggestions.append(
                 f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
             )
 
@@ -2866,13 +2866,14 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     clean_lines_list = comment_free_lua.splitlines()
 
     move_to_table_hits = []
-    _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues)
+    sv_suggestions = []
+    _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, sv_suggestions)
     _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_issues)
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_event_filters(content, raw_lines, lua_issues)
     _check_lua_libgroupbroadcast_ids(file_name, content, active_extract_dir, addon_ctx, lua_issues)
     _check_lua_global_variable_leaks(content, raw_lines, addon_ctx, lua_issues, move_to_table_hits=move_to_table_hits)
-    lua_suggestions = _check_lua_global_tables_and_locals(
+    lua_suggestions = sv_suggestions + _check_lua_global_tables_and_locals(
         comment_free_lua, raw_lines, clean_lines_list, lua_file_count, addon_ctx, lua_issues, dep_globals_set=dep_globals_set, file_name=file_name
     )
     if move_to_table_hits:
