@@ -2008,10 +2008,14 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 self.assertIn("[u][b]SavedVariables[/b][/u]", rendered)
                 self.assertIn("[u]Old character names used instead rename-safe character Ids[/u]", rendered)
                 self.assertIn("[u]SV name does not match manifest[/u]", rendered)
+                self.assertIn('[FONT="Impact"]Important review items[/FONT]', rendered)
+                self.assertNotIn("Critical violations", rendered)
                 self.assertIn('[FONT="Impact"]Best practices[/FONT]', rendered)
                 self.assertIn("[u]SV overwrites accross servers (maybe intended?)[/u]", rendered)
                 self.assertIn('[spoiler][SIZE="2"][u][b]\\Core.lua[/b][/u]\n  4: HWH.badAccount', rendered)
                 self.assertGreater(rendered.index("SV overwrites accross servers (maybe intended?)"), rendered.index("Best practices"))
+                self.assertIn("[u]Use event filters for combat instead of checking code slower in lua[/u]", rendered)
+                self.assertGreater(rendered.index("Use event filters for combat instead of checking code slower in lua"), rendered.index("Best practices"))
             finally:
                 if os.path.exists(tmp_rep):
                     os.remove(tmp_rep)
@@ -2028,6 +2032,41 @@ class TestEsouiModularSmoke(unittest.TestCase):
             ok_yes, force_yes = esoui_codecheck._confirm_duplicate_completed_check("last 2", "last 2", False)
         self.assertTrue(ok_yes)
         self.assertTrue(force_yes)
+
+
+    def test_39_combat_event_source_unit_type_param_index(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file
+
+        lua_src = (
+            "local Addon = { name = 'SpamTest' }\n"
+            "local function OnCombatEvent(_, result, _, abilityName, _, _, sourceName, sourceType, targetName, targetType, hitValue)\n"
+            "    if not targetName or targetName == '' then\n"
+            "        targetName = '???'\n"
+            "    end\n"
+            "    if targetName == GetUnitName('player') then\n"
+            "        targetName = 'me'\n"
+            "    end\n"
+            "end\n"
+            "EVENT_MANAGER:RegisterForEvent(Addon.name, EVENT_COMBAT_EVENT, OnCombatEvent)\n"
+            "EVENT_MANAGER:AddFilterForEvent(Addon.name, EVENT_COMBAT_EVENT, REGISTER_FILTER_SOURCE_COMBAT_UNIT_TYPE, COMBAT_UNIT_TYPE_NONE)\n"
+        )
+        ctx = {
+            "has_bindings_xml": False,
+            "xml_content": "",
+            "all_global_tables": {"Addon"},
+            "dynamic_globals": set(),
+            "saved_variables": set(),
+            "root_addon_manifests": ["SpamTest.txt"],
+            "root_txt_manifests": [],
+        }
+        with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+            "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+        ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+            res = analyze_lua_file("SpamTest/SpamWindow.lua", lua_src, ".", ctx)
+
+        self.assertNotIn("redundant 'targetName' check", res)
+        self.assertNotIn("Use event filters for combat", res)
 
 
 if __name__ == "__main__":

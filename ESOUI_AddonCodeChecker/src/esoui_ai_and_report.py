@@ -1109,6 +1109,20 @@ def _parse_findings_into_report_data(rel_path, category, raw_result, report_data
                     sv_bp_bucket[sub_hdr][rel_norm].append((line_no, code_snip))
                     report_data["_last_bp_rule"] = None
                     continue
+                ev_bp_m = re.match(
+                    r'^(Use event filters for [^:]+):\s*(EVENT_[A-Z0-9_]+)\s*\(line\s+(\d+)\)\s*\((.+)\)\s*$',
+                    bp_header,
+                )
+                if ev_bp_m:
+                    rule_title = ev_bp_m.group(1).strip()
+                    ev_name = ev_bp_m.group(2).strip()
+                    line_no = ev_bp_m.group(3).strip()
+                    snippet_txt = ev_bp_m.group(4).strip()
+                    report_data["best_practices"][rule_title].append(
+                        (f"EVENT_FILTER::{ev_name}::{rel_norm}", line_no, snippet_txt)
+                    )
+                    report_data["_last_bp_rule"] = None
+                    continue
                 if bp_header.startswith("Hardcoded language files - Use dynamic $(language):"):
                     raw_files = bp_header.split(":", 1).__getitem__(1).strip()
                     for lf_item in raw_files.split(","):
@@ -1303,12 +1317,9 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
 
     lb, rb = chr(91), chr(93)
     out = [
-        "Welcome. Please review the add-on upload rules and best practices, and ensure all of your uploads follow them:",
+        "Hi/Welcome! Please review the ESOUI upload rules & best practices (especially AI disclosure and credits):",
         f"{lb}url{rb}{ESOUI_UPLOAD_RULES_URL}{lb}/url{rb}",
-        "",
-        "Below you'll find the report for your uploaded zip archive. Only findings requiring attention are listed.",
-        "Please also read the other rules and best practices, especially the AI disclosure and credits parts, and apply them where applicable.",
-        "Thank you very much for supporting our addon quality and compatibility efforts.",
+        "Below is an automated review of your archive highlighting items to look into — Changes are optional (unless upload rules are violated) but we kindly ask to review them to support our addon quality & compatibility efforts.",
         "",
         f'{lb}b{rb}{lb}u{rb}{lb}color="RoyalBlue"{rb}Addon check - report results{lb}/color{rb}{lb}/u{rb}{lb}/b{rb}',
         f"{lb}b{rb}TIMESTAMP{lb}/b{rb}:    {timestamp_str}",
@@ -1361,7 +1372,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
         or (include_multi_globals and bool(report_data.get("bp_grouped_globals")))
     )
     if has_crit:
-        out.append(f'{lb}SIZE="4"{rb}{lb}b{rb}{lb}u{rb}{lb}color="Red"{rb}{lb}FONT="Impact"{rb}Critical violations{lb}/FONT{rb}{lb}/color{rb}{lb}/u{rb}{lb}/b{rb}{lb}/SIZE{rb}')
+        out.append(f'{lb}SIZE="4"{rb}{lb}b{rb}{lb}u{rb}{lb}color="Red"{rb}{lb}FONT="Impact"{rb}Important review items{lb}/FONT{rb}{lb}/color{rb}{lb}/u{rb}{lb}/b{rb}{lb}/SIZE{rb}')
         if report_data["zip_violations"]:
             out.append("")
             out.append(f'{lb}b{rb}{lb}FONT="Book Antiqua"{rb}ZIP Archive{lb}/FONT{rb}{lb}/b{rb}')
@@ -1773,6 +1784,49 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
                     spoiler_body = "\n".join(spoiler_lines)
                     spoiler_part = f' {lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}' if spoiler_body else ""
                     out.append(f"{lb}*{rb} {f_path}{spoiler_part}")
+            elif any(f_path.startswith("EVENT_FILTER::") for f_path, _, _ in entries):
+                grouped_ev_filters = defaultdict(list)
+                ev_order = []
+                for f_path, ln_no, code_txt in entries:
+                    if f_path.startswith("EVENT_FILTER::"):
+                        _, ev_name, real_file = f_path.split("::", 2)
+                        short_real = _strip_addon_root_prefix(real_file)
+                        key = (ev_name, short_real)
+                        if key not in grouped_ev_filters:
+                            ev_order.append(key)
+                        grouped_ev_filters[key].append((ln_no, code_txt))
+                for ev_name, short_real in ev_order:
+                    ev_hits = grouped_ev_filters[(ev_name, short_real)]
+                    by_line = defaultdict(list)
+                    line_order = []
+                    for ln_no, code_txt in ev_hits:
+                        if ln_no not in by_line:
+                            line_order.append(ln_no)
+                        if " -- " in code_txt:
+                            code_part, reason_part = code_txt.split(" -- ", 1)
+                        else:
+                            code_part, reason_part = code_txt, ""
+                        by_line[ln_no].append((code_part.strip(), reason_part.strip()))
+                    spoiler_sections = []
+                    for ln_no in line_order:
+                        header_loc = f"{short_real}:{ln_no}" if ln_no else short_real
+                        line_items = by_line[ln_no]
+                        base_code = next((c for c, _ in line_items if c), "")
+                        reasons = []
+                        for _, r_txt in line_items:
+                            if r_txt and r_txt not in reasons:
+                                reasons.append(r_txt)
+                        sec_lines = [f"{lb}u{rb}{lb}b{rb}{header_loc}{lb}/b{rb}{lb}/u{rb}"]
+                        if base_code:
+                            sec_lines.append(base_code)
+                        for r_txt in reasons:
+                            sec_lines.append(f"- {r_txt}")
+                        spoiler_sections.append("\n".join(sec_lines))
+                    spoiler_body = "\n\n".join(spoiler_sections)
+                    out.append(
+                        f'{lb}*{rb} {lb}b{rb}{ev_name}{lb}/b{rb}\n'
+                        f'{lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}'
+                    )
             elif compact_bp and len(entries) > 1:
                 by_file = defaultdict(list)
                 for f_path, ln_no, code_txt in entries:
@@ -1798,7 +1852,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
 
     if not has_crit and not has_unverified and not has_bp:
         out.append("")
-        out.append(f'{lb}color="Green"{rb}No critical violations or best practice issues found.{lb}/color{rb}')
+        out.append(f'{lb}color="Green"{rb}No important review items or best practice issues found.{lb}/color{rb}')
 
     return "\n".join(out).strip() + "\n"
 def _close_open_bbcode_tags(text_fragment):

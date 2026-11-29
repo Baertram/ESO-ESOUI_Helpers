@@ -170,7 +170,7 @@ FILTER_TYPE_PARAM_INDEX = {
     ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_COMBAT_RESULT"): 1,
     ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_IS_ERROR"): 2,
     ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_POWER_TYPE"): 11,
-    ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_SOURCE_COMBAT_UNIT_TYPE"): 8,
+    ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_SOURCE_COMBAT_UNIT_TYPE"): 7,
     ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_TARGET_COMBAT_UNIT_TYPE"): 10,
     ("EVENT_COMBAT_EVENT", "REGISTER_FILTER_ABILITY_ID"): 16,
     ("EVENT_EFFECT_CHANGED", "REGISTER_FILTER_UNIT_TAG"): 6,
@@ -1484,11 +1484,11 @@ def _get_event_filter_spec(event_name):
             "Use event filters for unit tags instead of checking code slower in lua",
         )
     return None, None
-def _check_lua_event_filters(content, raw_lines, lua_issues):
+def _check_lua_event_filters(content, raw_lines, lua_suggestions):
     """
-    Prüft RegisterForEvent-Aufrufe für filterbare ESO-Events:
-      1) Wurde kein passendes AddFilterForEvent für das Event genutzt -> Critical Violation.
-      2) Wurde AddFilterForEvent genutzt, prüft aber der Callback denselben Parameter erneut im Lua-Code -> Critical Violation.
+    Prüft RegisterForEvent-Aufrufe für filterbare ESO-Events (Best Practice):
+      1) Wurde kein passendes AddFilterForEvent für das Event genutzt -> Best Practice.
+      2) Wurde AddFilterForEvent genutzt, prüft aber der Callback denselben Parameter erneut im Lua-Code -> Best Practice.
     """
     if not is_index_built():
         build_esoui_index_once()
@@ -1568,7 +1568,7 @@ def _check_lua_event_filters(content, raw_lines, lua_issues):
                     )
                     if not uses_unit_tag_arg:
                         continue
-            lua_issues.append(f"{rule_title}: {ev_name} (line {line_no}) ({orig_line})")
+            lua_suggestions.append(f"{rule_title}: {ev_name} (line {line_no}) ({orig_line})")
             continue
         if not cb_params or not cb_body:
             continue
@@ -1592,7 +1592,7 @@ def _check_lua_event_filters(content, raw_lines, lua_issues):
                     if param_var and param_var != "_" and re.search(
                         r'\bif\b[^;\n]*\b' + re.escape(param_var) + r'\b\s*(?:==|~=)', cb_body
                     ):
-                        lua_issues.append(
+                        lua_suggestions.append(
                             f"{rule_title}: {ev_name} (line {line_no}) "
                             f"({orig_line} -- redundant '{param_var}' check in callback despite {f_type}={f_val})"
                         )
@@ -1624,12 +1624,12 @@ def _check_lua_event_filters(content, raw_lines, lua_issues):
                         )
                     )
                     if has_prefix_match:
-                        lua_issues.append(
+                        lua_suggestions.append(
                             f"{rule_title}: {ev_name} (line {line_no}) "
                             f"({orig_line} -- Use REGISTER_FILTER_UNIT_TAG_PREFIX instead of filtering '{u_var}' in Lua)"
                         )
                     elif has_exact_eq:
-                        lua_issues.append(
+                        lua_suggestions.append(
                             f"{rule_title}: {ev_name} (line {line_no}) "
                             f"({orig_line} -- Use REGISTER_FILTER_UNIT_TAG instead of checking '{u_var}' in Lua)"
                         )
@@ -2870,7 +2870,7 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, sv_suggestions)
     _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_issues)
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)
-    _check_lua_event_filters(content, raw_lines, lua_issues)
+    _check_lua_event_filters(content, raw_lines, sv_suggestions)
     _check_lua_libgroupbroadcast_ids(file_name, content, active_extract_dir, addon_ctx, lua_issues)
     _check_lua_global_variable_leaks(content, raw_lines, addon_ctx, lua_issues, move_to_table_hits=move_to_table_hits)
     lua_suggestions = sv_suggestions + _check_lua_global_tables_and_locals(
