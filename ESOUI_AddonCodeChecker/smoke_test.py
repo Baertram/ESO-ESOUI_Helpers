@@ -2069,5 +2069,101 @@ class TestEsouiModularSmoke(unittest.TestCase):
         self.assertNotIn("Use event filters for combat", res)
 
 
+    def test_40_semicolon_separated_multiple_locals_on_same_line(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file
+
+        lua_src = (
+            "local A = {}\n"
+            "function A:CartographySummary()\n"
+            "    local state=self:CartographyState(); local visits,cells,items=0,0,0\n"
+            "    for _,world in pairs(state.worlds) do\n"
+            "        for _,zone in pairs(world) do\n"
+            "            for _,cell in pairs(zone) do\n"
+            "                cells=cells+1; visits=visits+cell.visits\n"
+            "                for _,count in pairs(cell.items) do items=items+count end\n"
+            "            end\n"
+            "        end\n"
+            "    end\n"
+            "    return visits, cells, items\n"
+            "end\n"
+            "function A:RecordRefining(key,inputs,outputs,details)\n"
+            "    local coreInputs=0; local bases={}; local convertedBooster=false\n"
+            "    for id,n in pairs(inputs) do\n"
+            "        if details.core then\n"
+            "            coreInputs=coreInputs+n\n"
+            "            if details.base then bases[details.base]=true end\n"
+            "        elseif details.convertsBooster then convertedBooster=true end\n"
+            "    end\n"
+            "    return coreInputs, bases, convertedBooster\n"
+            "end\n"
+        )
+        ctx = {
+            "has_bindings_xml": False,
+            "xml_content": "",
+            "all_global_tables": {"AltHarvestItems"},
+            "dynamic_globals": set(),
+            "saved_variables": set(),
+            "root_addon_manifests": ["AltHarvestItems.txt"],
+            "root_txt_manifests": [],
+        }
+        with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+            "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+        ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+            res = analyze_lua_file("AltHarvestItems/Cartography.lua", lua_src, ".", ctx)
+
+        self.assertNotIn("Global Variable Pollution", res)
+        self.assertIn("[STATUS] PASS", res)
+
+    def test_41_zo_create_string_id_dynamic_prefix_constants(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "AltHarvestItems")
+            lang_dir = os.path.join(addon_dir, "lang")
+            os.makedirs(lang_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "AltHarvestItems.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: AltHarvestItems\n## APIVersion: 101051\nlang/default.lua\nlang/$(language).lua\n")
+
+            default_lua = (
+                "AltHarvestItems = AltHarvestItems or { localeTables = {} }\n"
+                "local A = AltHarvestItems\n"
+                "A.localeTables.en = {\n"
+                '    ["NAME"] = "Name",\n'
+                '    ["QUANTITY"] = "Quantity",\n'
+                "}\n"
+                "for key, value in pairs(A.localeTables.en) do\n"
+                '    ZO_CreateStringId("ALTHARVESTITEMS_" .. key, value)\n'
+                "end\n"
+            )
+            de_lua = (
+                "local strings = {\n"
+                '    [ALTHARVESTITEMS_NAME] = "Name",\n'
+                '    [ALTHARVESTITEMS_QUANTITY] = "Menge",\n'
+                '    [ALTHARVESTITEMS_DYNAMIC_CAT_TITLE] = "Kategorie",\n'
+                "}\n"
+            )
+            with open(os.path.join(lang_dir, "default.lua"), "w", encoding="utf-8") as f1:
+                f1.write(default_lua)
+            with open(os.path.join(lang_dir, "de.lua"), "w", encoding="utf-8") as f2:
+                f2.write(de_lua)
+
+            ctx = collect_addon_context(tmp_dir)
+            self.assertIn("ALTHARVESTITEMS_NAME", ctx.get("dynamic_globals"))
+            self.assertIn("ALTHARVESTITEMS_QUANTITY", ctx.get("dynamic_globals"))
+            self.assertIn("ALTHARVESTITEMS_", ctx.get("dynamic_global_prefixes"))
+
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_de = analyze_lua_file("AltHarvestItems/lang/de.lua", de_lua, tmp_dir, ctx)
+
+            self.assertNotIn("ALTHARVESTITEMS_NAME", res_de)
+            self.assertNotIn("ALTHARVESTITEMS_QUANTITY", res_de)
+            self.assertNotIn("ALTHARVESTITEMS_DYNAMIC_CAT_TITLE", res_de)
+            self.assertIn("[STATUS] PASS", res_de)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

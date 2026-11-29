@@ -891,6 +891,60 @@ def _detect_public_api_functions_on_globals(lua_texts_by_rel_path, all_global_ta
     return False
 
 
+def _extract_zo_created_string_ids(clean_lua, extra_table_keys=None):
+    """
+    Extracts global string ID constants and dynamic prefixes registered via ZO_CreateStringId(...).
+    Returns (exact_names_set, dynamic_prefixes_set).
+    """
+    exact_names = set()
+    dynamic_prefixes = set()
+    if not clean_lua or "ZO_CreateStringId" not in clean_lua:
+        return exact_names, dynamic_prefixes
+
+    local_str_consts = dict(
+        re.findall(r'\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']', clean_lua)
+    )
+    table_keys = set(extra_table_keys or ())
+    for km in re.finditer(r'\[\s*["\']([A-Za-z0-9_]+)["\']\s*\]\s*=', clean_lua):
+        table_keys.add(km.group(1))
+    for km2 in re.finditer(r'(?<![A-Za-z0-9_.:])\b([A-Z][A-Z0-9_]{1,})\b\s*=(?!=)', clean_lua):
+        table_keys.add(km2.group(1))
+
+    for cm in re.finditer(r'\bZO_CreateStringId\s*\(', clean_lua):
+        args_raw, _ = _extract_balanced_call_args(clean_lua, cm.end() - 1)
+        if not args_raw:
+            continue
+        args = _split_top_level_lua_args(args_raw)
+        if not args:
+            continue
+        first_arg = next(iter(args)).strip()
+
+        lit_m = re.match(r'^["\']([A-Za-z_][A-Za-z0-9_]*)["\']$', first_arg)
+        if lit_m:
+            exact_names.add(lit_m.group(1))
+            continue
+
+        if first_arg in local_str_consts:
+            exact_names.add(local_str_consts[first_arg])
+            continue
+
+        concat_m = re.match(
+            r'^(?:["\']([A-Za-z_][A-Za-z0-9_]*)["\']|([A-Za-z_][A-Za-z0-9_]*))\s*\.\.\s*(.+)$',
+            first_arg,
+        )
+        if concat_m:
+            raw_pfx = concat_m.group(1) or local_str_consts.get(concat_m.group(2) or "", "")
+            if raw_pfx and re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', raw_pfx):
+                if len(raw_pfx) >= 4:
+                    dynamic_prefixes.add(raw_pfx)
+                for tk in table_keys:
+                    cand = f"{raw_pfx}{tk}"
+                    if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', cand):
+                        exact_names.add(cand)
+
+    return exact_names, dynamic_prefixes
+
+
 def collect_addon_context(extract_dir):
     """Collects Bindings.xml presence, XML content, global tables, SavedVariables, and manifests."""
     has_bindings_xml = False
@@ -898,6 +952,7 @@ def collect_addon_context(extract_dir):
     xml_combined_parts = []
     all_global_tables = set()
     dynamic_globals = set()
+    dynamic_global_prefixes = set()
     saved_variables = set()
     root_addon_manifests = []
     root_txt_manifests = []
@@ -1099,6 +1154,18 @@ def collect_addon_context(extract_dir):
                         dyn_wrapper_funcs[fn_name.split(".")[-1].split(":")[-1]] = p_idx
                         break
 
+        addon_table_keys = set()
+        for _, l_txt in lua_texts_for_dyn_g:
+            for km in re.finditer(r'\[\s*["\']([A-Za-z0-9_]+)["\']\s*\]\s*=', l_txt):
+                addon_table_keys.add(km.group(1))
+            for km2 in re.finditer(r'(?<![A-Za-z0-9_.:])\b([A-Z][A-Z0-9_]{1,})\b\s*=(?!=)', l_txt):
+                addon_table_keys.add(km2.group(1))
+
+        for _, l_txt in lua_texts_for_dyn_g:
+            zo_exact, zo_pfxs = _extract_zo_created_string_ids(l_txt, extra_table_keys=addon_table_keys)
+            dynamic_globals.update(zo_exact)
+            dynamic_global_prefixes.update(zo_pfxs)
+
         for rel_f_norm, l_txt in lua_texts_for_dyn_g:
             for fn_name, p_idx in dyn_wrapper_funcs.items():
                 call_rx = re.compile(r'\b' + re.escape(fn_name) + r'\s*\(')
@@ -1157,6 +1224,7 @@ def collect_addon_context(extract_dir):
         "xml_content": "\n".join(xml_combined_parts),
         "all_global_tables": all_global_tables,
         "dynamic_globals": dynamic_globals,
+        "dynamic_global_prefixes": dynamic_global_prefixes,
         "saved_variables": saved_variables,
         "root_addon_manifests": root_addon_manifests,
         "root_txt_manifests": root_txt_manifests,
@@ -1169,40 +1237,46 @@ def collect_addon_context(extract_dir):
 
 
 def _extract_multiline_local_decls(code_only):
-    """Extracts (end_line_idx, [var_names]) for single-line, inline, and multi-line 'local a,\\n b = ...' declarations."""
+    """Extracts (end_line_idx, [var_names]) for single-line, semicolon-chained, and multi-line 'local a,\n b = ...' declarations."""
     lines = code_only.splitlines()
     results = []
     idx = 0
     total = len(lines)
-    start_rx = re.compile(r'\blocal\s+(?!function\b)(.+)$')
+    start_rx = re.compile(r'\blocal\s+(?!function\b)')
     while idx < total:
-        m = start_rx.search(lines.__getitem__(idx))
-        if not m:
+        line_str = lines.__getitem__(idx)
+        matches = list(start_rx.finditer(line_str))
+        if not matches:
             idx += 1
             continue
-        collected_parts = []
-        cur_idx = idx
-        first_rhs = m.group(1)
-        while cur_idx < total:
-            seg = first_rhs if cur_idx == idx else lines.__getitem__(cur_idx)
-            m_assign = re.search(r'(?<![=!<>~])=(?!=)', seg)
-            if m_assign:
-                lhs_part = seg[:m_assign.start()]
-                collected_parts.append(lhs_part)
-                break
-            collected_parts.append(seg)
-            if not seg.rstrip().endswith(","):
-                break
-            cur_idx += 1
-        joined_lhs = " ".join(collected_parts)
-        var_names = [
-            tok.strip()
-            for tok in joined_lhs.split(",")
-            if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', tok.strip()) and tok.strip() != "function"
-        ]
-        if var_names:
-            results.append((cur_idx, var_names))
-        idx = cur_idx + 1
+        max_cur_idx = idx
+        for m in matches:
+            collected_parts = []
+            cur_idx = idx
+            first_rhs = line_str[m.end():]
+            while cur_idx < total:
+                seg = first_rhs if cur_idx == idx else lines.__getitem__(cur_idx)
+                stmt_seg = next(iter(seg.split(";", 1)))
+                m_assign = re.search(r'(?<![=!<>~])=(?!=)', stmt_seg)
+                if m_assign:
+                    lhs_part = stmt_seg[:m_assign.start()]
+                    collected_parts.append(lhs_part)
+                    break
+                collected_parts.append(stmt_seg)
+                if ";" in seg or not stmt_seg.rstrip().endswith(","):
+                    break
+                cur_idx += 1
+            if cur_idx > max_cur_idx:
+                max_cur_idx = cur_idx
+            joined_lhs = " ".join(collected_parts)
+            var_names = [
+                tok.strip()
+                for tok in joined_lhs.split(",")
+                if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', tok.strip()) and tok.strip() != "function"
+            ]
+            if var_names:
+                results.append((cur_idx, var_names))
+        idx = max_cur_idx + 1
     return results
 
 def _collect_lua_local_identifiers(code_only):
@@ -2838,6 +2912,10 @@ def extract_globals_from_lua_source(lua_code, rel_display_path):
     if has_dyn_g:
         for km in re.finditer(r'(?<![A-Za-z0-9_.:])\b([A-Z][A-Z0-9_]{2,})\b\s*=(?!=)', clean_lua):
             _record(km.group(1), km.start(1))
+    zo_exact_dep, _ = _extract_zo_created_string_ids(clean_lua)
+    for z_name in zo_exact_dep:
+        if z_name not in exposed:
+            exposed[z_name] = f"{rel_display_path}:1"
     return exposed
 def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     """Runs all static checks on a single Lua source file and queues unverified globals for AI."""
@@ -2923,11 +3001,14 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     parts_or_stem = file_name.replace("\\", "/").split("/") if ("\\" in file_name or "/" in file_name) else os.path.splitext(file_name)
     addon_main_namespace = next(iter(parts_or_stem))
     blessed_keywords = {str(addon_main_namespace)} | addon_ctx["all_global_tables"] | addon_ctx.get("dynamic_globals", set())
+    dyn_prefixes = tuple(sorted(addon_ctx.get("dynamic_global_prefixes") or ()))
 
     candidate_unknowns = []
     cross_ref_start = datetime.now()
     for word in words_to_check:
         if word not in ESOUI_RAM_DICTIONARY and word not in blessed_keywords:
+            if dyn_prefixes and word.startswith(dyn_prefixes):
+                continue
             if len(word) >= 3 and (word.startswith(("Get", "Set", "Is", "ZO_")) or word.isupper()):
                 candidate_unknowns.append(word)
 
