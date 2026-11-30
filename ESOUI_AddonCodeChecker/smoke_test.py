@@ -2200,6 +2200,127 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertIn("[STATUS] PASS", res1)
             self.assertIn("[STATUS] PASS", res2)
 
+    def test_43_local_alias_and_intermediate_table_addon_loaded_wpama(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "WPamA")
+            os.makedirs(addon_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "WPamA.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: What's Pledges and Master Writs\n## APIVersion: 101051\nWPamA_Init.lua\nWPamA.lua\n")
+
+            init_lua = (
+                "local Addon = {\n"
+                '    Name = "WPamA",\n'
+                '    Version = "2.5.0",\n'
+                "}\n"
+                "WPamA = Addon\n"
+            )
+            main_lua = (
+                "function WPamA.OnAddOnLoaded(event, addonName)\n"
+                "    if addonName == WPamA.Name then\n"
+                "        local EM = GetEventManager()\n"
+                "        local WN = WPamA.Name -- for common events\n"
+                "        EM:UnregisterForEvent(WN, EVENT_ADD_ON_LOADED)\n"
+                "    end\n"
+                "end\n"
+                "EVENT_MANAGER:RegisterForEvent(WPamA.Name, EVENT_ADD_ON_LOADED, WPamA.OnAddOnLoaded)\n"
+            )
+            with open(os.path.join(addon_dir, "WPamA_Init.lua"), "w", encoding="utf-8") as f1:
+                f1.write(init_lua)
+            with open(os.path.join(addon_dir, "WPamA.lua"), "w", encoding="utf-8") as f2:
+                f2.write(main_lua)
+
+            ctx = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res = analyze_lua_file("WPamA/WPamA.lua", main_lua, tmp_dir, ctx)
+
+            self.assertNotIn("Unregister EVENT_ADD_ON_LOADED", res)
+            self.assertNotIn("EVENT_ADD_ON_LOADED check does not match", res)
+            self.assertNotIn("EVENT_ADD_ON_LOADED addonName", res)
+
+    def test_44_nested_realm_lookup_table_for_account_wide_saved_vars(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "WPamA")
+            os.makedirs(addon_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "WPamA.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: WPamA\n## SavedVariables: WPamA_SV_Main\nWPamA_Consts.lua\nWPamA.lua\n")
+
+            consts_lua = (
+                "WPamA = WPamA or {}\n"
+                "WPamA.Consts = {\n"
+                "    RealmIndex = 0,\n"
+                '    Realms = {="Unk",="PTS",="NA",="EU"},\n'
+                "}\n"
+            )
+            main_lua = (
+                "function WPamA:InitSV()\n"
+                '    self.SV_Main = ZO_SavedVars:NewAccountWide("WPamA_SV_Main", 1, self.Consts.Realms[self.Consts.RealmIndex], {})\n'
+                "end\n"
+            )
+            with open(os.path.join(addon_dir, "WPamA_Consts.lua"), "w", encoding="utf-8") as f1:
+                f1.write(consts_lua)
+            with open(os.path.join(addon_dir, "WPamA.lua"), "w", encoding="utf-8") as f2:
+                f2.write(main_lua)
+
+            ctx = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res = analyze_lua_file("WPamA/WPamA.lua", main_lua, tmp_dir, ctx)
+
+            self.assertNotIn("SV overwrites accross servers", res)
+
+    def test_45_reassigned_namespace_var_with_event_filters(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        esoui_ram_index.parse_event_signatures_from_api_doc([
+            "* EVENT_INVENTORY_SINGLE_SLOT_UPDATE (*Bag* _bagId_, *integer* _slotIndex_, *bool* _isNewItem_, *ItemUISoundCategory* _itemSoundCategory_, *integer* _inventoryUpdateReason_, *integer* _stackCountChange_)",
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "WPamA")
+            os.makedirs(addon_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "WPamA.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: WPamA\n## APIVersion: 101051\nWPamA.lua\n")
+
+            lua_src = (
+                'WPamA = { Name = "WPamA" }\n'
+                "function WPamA.OnInvtUpdate(event, bagId, slotId)\n"
+                "    if (bagId == BAG_BACKPACK) or (bagId == BAG_BANK) then end\n"
+                "end\n"
+                "function WPamA.OnCompanionEquipSlotUpdate(event, bagId, slotId)\n"
+                "    if bagId ~= BAG_COMPANION_WORN then return end\n"
+                "end\n"
+                "function WPamA.Init()\n"
+                "    local EM = GetEventManager()\n"
+                "    local WN = WPamA.Name\n"
+                "    EM:RegisterForEvent(WN, EVENT_INVENTORY_SINGLE_SLOT_UPDATE, WPamA.OnInvtUpdate)\n"
+                '    WN = WPamA.Name .. "COMP"\n'
+                "    EM:RegisterForEvent(WN, EVENT_INVENTORY_SINGLE_SLOT_UPDATE, WPamA.OnCompanionEquipSlotUpdate)\n"
+                "    EM:AddFilterForEvent(WN, EVENT_INVENTORY_SINGLE_SLOT_UPDATE, REGISTER_FILTER_BAG_ID, BAG_COMPANION_WORN)\n"
+                "end\n"
+            )
+            with open(os.path.join(addon_dir, "WPamA.lua"), "w", encoding="utf-8") as lf:
+                lf.write(lua_src)
+
+            ctx = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res = analyze_lua_file("WPamA/WPamA.lua", lua_src, tmp_dir, ctx)
+
+            self.assertIn("Use event filters for inventory items instead of checking code slower in lua: EVENT_INVENTORY_SINGLE_SLOT_UPDATE (line 11)", res)
+            self.assertIn("redundant 'bagId' check in callback despite REGISTER_FILTER_BAG_ID=BAG_COMPANION_WORN", res)
+            self.assertIn("(line 13)", res)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

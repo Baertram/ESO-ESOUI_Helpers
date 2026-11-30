@@ -1211,18 +1211,30 @@ def collect_addon_context(extract_dir):
         primary_mf_stem = os.path.splitext(os.path.basename(mf)).__getitem__(0)
         if primary_mf_stem:
             break
+    addon_string_symbols = (
+        _collect_addon_string_symbols(lua_texts_for_dyn_g, all_global_tables, primary_mf_stem)
+        if extract_dir and os.path.exists(extract_dir)
+        else {}
+    )
+    addon_world_aware_symbols = {"GetWorldName"}
+    if extract_dir and os.path.exists(extract_dir):
+        for _, l_txt in lua_texts_for_dyn_g:
+            addon_world_aware_symbols.update(_collect_world_name_aware_symbols(l_txt))
+
     addon_loaded_state = (
         _collect_addon_loaded_state(
             lua_texts_for_dyn_g,
             all_global_tables,
             primary_mf_stem,
-            addon_ctx={"manifest_dirs": manifest_dirs},
+            addon_ctx={"manifest_dirs": manifest_dirs, "string_symbols": addon_string_symbols},
         )
         if extract_dir and os.path.exists(extract_dir)
         else None
     )
 
     return {
+        "string_symbols": addon_string_symbols,
+        "world_aware_symbols": addon_world_aware_symbols,
         "has_bindings_xml": has_bindings_xml,
         "is_library": is_library,
         "has_public_api_functions": has_public_api_functions,
@@ -1566,7 +1578,7 @@ def _get_event_filter_spec(event_name):
             "Use event filters for unit tags instead of checking code slower in lua",
         )
     return None, None
-def _check_lua_event_filters(content, raw_lines, lua_suggestions):
+def _check_lua_event_filters(content, raw_lines, lua_suggestions, addon_ctx=None):
     """
     Prüft RegisterForEvent-Aufrufe für filterbare ESO-Events (Best Practice):
       1) Wurde kein passendes AddFilterForEvent für das Event genutzt -> Best Practice.
@@ -1576,6 +1588,10 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions):
         build_esoui_index_once()
 
     clean_code = strip_lua_comments_preserve_lines(content)
+    str_consts = dict((addon_ctx or {}).get("string_symbols") or {})
+    str_consts.update(
+        _collect_addon_string_symbols([("", clean_code)], all_global_tables=(addon_ctx or {}).get("all_global_tables"))
+    )
     reg_rx = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_.:]*\s*:\s*)?RegisterForEvent\s*\(')
     flt_rx = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_.:]*\s*:\s*)?AddFilterForEvent\s*\(')
 
@@ -1602,7 +1618,8 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions):
             if f_type.startswith("REGISTER_FILTER_"):
                 pairs.append((f_type, f_val))
         if pairs:
-            filters_by_event[ev_name].append((handle_expr, pairs))
+            resolved_flt_ns = _resolve_string_expr_at_pos(handle_expr, m.start(), clean_code, str_consts)
+            filters_by_event[ev_name].append((handle_expr, resolved_flt_ns, m.start(), pairs))
 
     for m in reg_rx.finditer(clean_code):
         args_raw, _ = _extract_balanced_call_args(clean_code, m.end() - 1)
@@ -1619,10 +1636,20 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions):
         line_no = clean_code.count("\n", 0, m.start()) + 1
         orig_line = raw_lines[line_no - 1].strip() if (line_no - 1) < len(raw_lines) else ""
         ev_filters = filters_by_event.get(ev_name, [])
-        matching_handles = [
-            pairs for h_expr, pairs in ev_filters
-            if h_expr == handle_expr or any(ft in allowed_filters for ft, _ in pairs)
-        ]
+        resolved_reg_ns = _resolve_string_expr_at_pos(handle_expr, m.start(), clean_code, str_consts)
+
+        matching_handles = []
+        for h_expr, resolved_flt_ns, flt_pos, pairs in ev_filters:
+            if resolved_reg_ns is not None and resolved_flt_ns is not None:
+                if resolved_reg_ns == resolved_flt_ns:
+                    matching_handles.append(pairs)
+            elif h_expr == handle_expr:
+                lo, hi = min(m.start(), flt_pos), max(m.start(), flt_pos)
+                reassigned_between = bool(
+                    re.search(r"(?:^|[;\n])\s*(?:local\s+)?" + re.escape(handle_expr) + r"\s*=(?!=)", clean_code[lo:hi])
+                )
+                if not reassigned_between:
+                    matching_handles.append(pairs)
 
         cb_params, cb_body = [], ""
         if cb_expr.startswith("function"):
@@ -1781,13 +1808,14 @@ def _check_lua_ai_slop_patterns(content, raw_lines):
             report_lines.append(f"  - {ln} ({ident}): --{orig}")
     return "\n".join(report_lines)
 def _collect_addon_string_symbols(lua_texts_by_rel_path, all_global_tables=None, manifest_stem=""):
-    """Collects top-level string constants, table fields (e.g. Addon.name = '...'), and local table aliases."""
+    """Collects top-level & intermediate table string fields, global exports, and file-wide local aliases."""
     str_consts = {}
     if manifest_stem:
         str_consts["__MANIFEST_STEM__"] = manifest_stem
     gt_set = set(all_global_tables or ())
     if manifest_stem and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", manifest_stem):
         gt_set.add(manifest_stem)
+
     rx_top_assign = re.compile(
         r"""^\s*(local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*["']([^"'\r\n]+)["']"""
     )
@@ -1798,7 +1826,17 @@ def _collect_addon_string_symbols(lua_texts_by_rel_path, all_global_tables=None,
     rx_alias = re.compile(
         r"""\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)(?!\s*[.:\[(])\b"""
     )
+    rx_global_export = re.compile(
+        r"""^\s*(?!local\s)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*$""",
+        flags=re.MULTILINE,
+    )
+    rx_g_bracket_export = re.compile(
+        r"""_G\[\s*(?:["']([A-Za-z_][A-Za-z0-9_]*)["']|([A-Za-z_][A-Za-z0-9_]*))\s*\]\s*=\s*([A-Za-z_][A-Za-z0-9_]*)"""
+    )
     block_tok_rx = re.compile(r"\b(function|if|for|while|repeat|do|end|until)\b")
+
+    table_fields_by_owner = {}
+    exported_table_links = []
 
     for _, clean_lua in lua_texts_by_rel_path:
         brace_depth = 0
@@ -1811,6 +1849,7 @@ def _collect_addon_string_symbols(lua_texts_by_rel_path, all_global_tables=None,
                     is_local_kw, lhs, val = bool(m.group(1)), m.group(2), m.group(3)
                     if "." in lhs:
                         owner, member = lhs.split(".", 1)
+                        table_fields_by_owner.setdefault(owner, {})[member] = val
                         if owner in gt_set:
                             str_consts[lhs] = val
                             if member.lower() == "name" and val == manifest_stem:
@@ -1836,39 +1875,76 @@ def _collect_addon_string_symbols(lua_texts_by_rel_path, all_global_tables=None,
                     block_depth -= 1
                     in_loop_hdr = False
 
-        for gt in gt_set:
-            for tm in re.finditer(r"\b" + re.escape(gt) + r"\s*=\s*\{", clean_lua):
-                brace_start = tm.end() - 1
-                depth = 0
-                end_b = -1
-                for idx in range(brace_start, len(clean_lua)):
-                    ch = clean_lua[idx]
-                    if ch == "{":
-                        depth += 1
-                    elif ch == "}":
-                        depth -= 1
-                        if depth == 0:
-                            end_b = idx
-                            break
-                if end_b > brace_start:
-                    body = clean_lua[brace_start + 1:end_b]
-                    for fm in rx_tbl_field.finditer(body):
-                        k_name, v_str = fm.group(1), fm.group(2)
-                        str_consts[f"{gt}.{k_name}"] = v_str
+        for tm in re.finditer(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{", clean_lua):
+            tbl_owner = tm.group(1)
+            brace_start = tm.end() - 1
+            depth = 0
+            end_b = -1
+            for idx in range(brace_start, len(clean_lua)):
+                ch = clean_lua.__getitem__(idx)
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_b = idx
+                        break
+            if end_b > brace_start:
+                body = clean_lua[brace_start + 1:end_b]
+                for fm in rx_tbl_field.finditer(body):
+                    k_name, v_str = fm.group(1), fm.group(2)
+                    table_fields_by_owner.setdefault(tbl_owner, {})[k_name] = v_str
+                    if tbl_owner in gt_set:
+                        str_consts[f"{tbl_owner}.{k_name}"] = v_str
                         if k_name.lower() == "name" and v_str == manifest_stem:
                             str_consts[k_name] = v_str
                         elif k_name.lower() in ("addonname", "addon_name", "id"):
                             str_consts.setdefault(k_name, v_str)
 
-        for am in rx_alias.finditer(clean_lua):
-            alias_name, target_name = am.group(1), am.group(2)
-            if target_name in str_consts:
-                str_consts.setdefault(alias_name, str_consts[target_name])
-            prefix = f"{target_name}."
-            for k_existing, v_existing in list(str_consts.items()):
-                if k_existing.startswith(prefix):
-                    member = k_existing[len(prefix):]
-                    str_consts[f"{alias_name}.{member}"] = v_existing
+        for em in rx_global_export.finditer(clean_lua):
+            dst_tbl, src_tbl = em.group(1), em.group(2)
+            if dst_tbl != src_tbl:
+                exported_table_links.append((dst_tbl, src_tbl))
+
+        for gm in rx_g_bracket_export.finditer(clean_lua):
+            lit_g, var_g, src_tbl = gm.group(1), gm.group(2), gm.group(3)
+            dst_tbl = lit_g or str_consts.get(var_g or "", "")
+            if dst_tbl and dst_tbl != src_tbl:
+                exported_table_links.append((dst_tbl, src_tbl))
+
+    for dst_tbl, src_tbl in exported_table_links:
+        if src_tbl in table_fields_by_owner:
+            dst_bucket = table_fields_by_owner.setdefault(dst_tbl, {})
+            for k_name, v_str in table_fields_by_owner[src_tbl].items():
+                dst_bucket.setdefault(k_name, v_str)
+                str_consts.setdefault(f"{dst_tbl}.{k_name}", v_str)
+                if k_name.lower() == "name" and v_str == manifest_stem:
+                    str_consts[k_name] = v_str
+
+    if manifest_stem:
+        for gt in gt_set:
+            if gt == manifest_stem:
+                str_consts.setdefault(f"{gt}.Name", manifest_stem)
+                str_consts.setdefault(f"{gt}.name", manifest_stem)
+
+    for _ in range(4):
+        changed = False
+        for _, clean_lua in lua_texts_by_rel_path:
+            for am in rx_alias.finditer(clean_lua):
+                alias_name, target_name = am.group(1), am.group(2)
+                if target_name in str_consts and alias_name not in str_consts:
+                    str_consts[alias_name] = str_consts[target_name]
+                    changed = True
+                prefix = f"{target_name}."
+                for k_existing, v_existing in list(str_consts.items()):
+                    if k_existing.startswith(prefix):
+                        member = k_existing[len(prefix):]
+                        aliased_key = f"{alias_name}.{member}"
+                        if aliased_key not in str_consts:
+                            str_consts[aliased_key] = v_existing
+                            changed = True
+        if not changed:
+            break
 
     return str_consts
 
@@ -1885,13 +1961,67 @@ def _resolve_lua_string_expr(expr, str_consts):
         return str_consts[s]
     if "." in s:
         owner_part, member = s.rsplit(".", 1)
-        if member == "name" and str_consts.get("__MANIFEST_STEM__"):
+        if member.lower() == "name" and str_consts.get("__MANIFEST_STEM__"):
             m_stem = str_consts.get("__MANIFEST_STEM__")
             if owner_part == m_stem or f"{owner_part}.{member}" in str_consts:
                 return str_consts.get(f"{owner_part}.{member}", m_stem)
         if member.lower() != "name" and member in str_consts:
             return str_consts[member]
     return None
+
+
+def _eval_lua_string_concat_expr(expr, str_consts):
+    """Evaluates single string expressions and Lua '..' concatenations (e.g. WPamA.Name .. 'COMP')."""
+    s = (expr or "").strip()
+    if not s:
+        return None
+    if ".." not in s:
+        return _resolve_lua_string_expr(s, str_consts)
+    parts = [p.strip() for p in s.split("..")]
+    resolved_parts = []
+    for p in parts:
+        val = _resolve_lua_string_expr(p, str_consts)
+        if val is None:
+            return None
+        resolved_parts.append(val)
+    return "".join(resolved_parts)
+
+
+def _resolve_string_expr_at_pos(expr, char_pos, clean_lua, str_consts, enclosing_owner_spans=None):
+    """Resolves a string expression or reassigned local/variable at its exact character offset."""
+    s = (expr or "").strip()
+    if not s:
+        return None
+    if ".." in s:
+        parts = [p.strip() for p in s.split("..")]
+        out = []
+        for p in parts:
+            v = _resolve_string_expr_at_pos(p, char_pos, clean_lua, str_consts, enclosing_owner_spans)
+            if v is None:
+                return None
+            out.append(v)
+        return "".join(out)
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s) and clean_lua and char_pos is not None:
+        preceding = clean_lua[:char_pos]
+        assigns = re.findall(
+            r"(?:^|[;\n])\s*(?:local\s+)?" + re.escape(s) + r"\s*=(?!=)\s*([^\r\n;]+)",
+            preceding,
+        )
+        if assigns:
+            rhs_expr = assigns.__getitem__(-1).strip()
+            if rhs_expr != s:
+                res_rhs = _eval_lua_string_concat_expr(rhs_expr, str_consts)
+                if res_rhs is not None:
+                    return res_rhs
+    res = _eval_lua_string_concat_expr(s, str_consts)
+    if res is None and s.startswith("self.") and enclosing_owner_spans and char_pos is not None:
+        mem_part = s[5:]
+        for s_pos, e_pos, owner_tbl in enclosing_owner_spans:
+            if s_pos <= char_pos <= e_pos:
+                cand = _eval_lua_string_concat_expr(f"{owner_tbl}.{mem_part}", str_consts)
+                if cand is not None:
+                    return cand
+    return res
 
 
 def _resolve_owning_addon_name(file_name, addon_ctx, fallback_stem=""):
@@ -1997,16 +2127,11 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
             _, fn_b = _extract_lua_function_body_from_offset(clean_lua, fm_self.start())
             enclosing_owner_spans.append((fm_self.start(), fm_self.end() + len(fn_b), fm_self.group(1)))
 
+        merged_ns_consts = dict(str_consts)
+        merged_ns_consts.update(file_str_consts)
+
         def _resolve_ns_at_pos(ns_expr, char_pos):
-            res = _resolve_lua_string_expr(ns_expr, file_str_consts)
-            if res is None and ns_expr.startswith("self."):
-                mem_part = ns_expr[5:]
-                for s_pos, e_pos, owner_tbl in enclosing_owner_spans:
-                    if s_pos <= char_pos <= e_pos:
-                        cand = _resolve_lua_string_expr(f"{owner_tbl}.{mem_part}", file_str_consts)
-                        if cand is not None:
-                            return cand
-            return res
+            return _resolve_string_expr_at_pos(ns_expr, char_pos, clean_lua, merged_ns_consts, enclosing_owner_spans)
 
         for fn_key, (params, body, fn_ln, _) in _extract_all_lua_function_defs(clean_lua, all_global_tables).items():
             if "." in fn_key or ":" in fn_key:
@@ -2313,56 +2438,64 @@ def _resolve_manifest_saved_variables_for_file(file_name, addon_ctx):
 
 
 def _collect_world_name_aware_symbols(clean_code):
-    """Collects variables, functions, and lookup tables that derive directly or indirectly from GetWorldName()."""
+    """Collects variables, functions, and nested lookup tables deriving from GetWorldName() or NA/EU/PTS servers."""
     aware = {"GetWorldName"}
     if not clean_code:
         return aware
+
+    server_lit_rx = re.compile(r"""["'](?:NA|EU|PTS)(?:\s+Megaserver)?["']""")
+
+    def _register_world_symbol(sym_path):
+        clean_s = (sym_path or "").strip()
+        if not clean_s:
+            return
+        aware.add(clean_s)
+        parts = clean_s.split(".")
+        aware.add(parts.__getitem__(-1))
+        if len(parts) >= 2:
+            aware.add("self." + ".".join(parts[1:]))
+            aware.add("self." + parts.__getitem__(-1))
+
+    tok_rx = re.compile(
+        r"""(?:\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{)|(\{)|(\})|(["'](?:NA|EU|PTS)(?:\s+Megaserver)?["'])|(\bGetWorldName\b)"""
+    )
+    table_stack = []
+    for tm in tok_rx.finditer(clean_code):
+        named_tbl, open_b, close_b, srv_lit, gwn = tm.groups()
+        if named_tbl:
+            parent_prefix = next((p for p in reversed(table_stack) if p), "")
+            full_path = f"{parent_prefix}.{named_tbl}" if (parent_prefix and "." not in named_tbl) else named_tbl
+            table_stack.append(full_path)
+        elif open_b:
+            table_stack.append("")
+        elif close_b:
+            if table_stack:
+                table_stack.pop()
+        elif (srv_lit or gwn) and table_stack:
+            for active_tbl in table_stack:
+                if active_tbl:
+                    _register_world_symbol(active_tbl)
+
     assign_rx = re.compile(r"(?:^|[;\n])\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=(?!=)\s*([^\r\n;]+)")
     for _ in range(4):
         changed = False
         for m in assign_rx.finditer(clean_code):
             lhs = m.group(1).strip()
             rhs = m.group(2).strip()
-            if any(re.search(r"\b" + re.escape(sym) + r"\b", rhs) for sym in aware):
-                if lhs not in aware:
-                    aware.add(lhs)
-                    changed = True
-                short_lhs = lhs.split(".").pop()
-                if short_lhs not in aware:
-                    aware.add(short_lhs)
+            if server_lit_rx.search(rhs) or any(re.search(r"\b" + re.escape(sym) + r"\b", rhs) for sym in aware):
+                before_len = len(aware)
+                _register_world_symbol(lhs)
+                if len(aware) > before_len:
                     changed = True
         if not changed:
             break
 
-    tbl_rx = re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{")
-    for tm in tbl_rx.finditer(clean_code):
-        t_name = tm.group(1).strip()
-        b_start = tm.end() - 1
-        depth = 0
-        end_b = -1
-        for idx in range(b_start, len(clean_code)):
-            ch = clean_code.__getitem__(idx)
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end_b = idx
-                    break
-        if end_b > b_start:
-            body = clean_code[b_start + 1:end_b]
-            if re.search(r"""["'](?:NA|EU|PTS)(?:\s+Megaserver)?["']""", body) or any(
-                re.search(r"\b" + re.escape(sym) + r"\b", body) for sym in aware
-            ):
-                aware.add(t_name)
-                aware.add(t_name.split(".").pop())
-
     for fn_key, (_, fn_body, _, _) in _extract_all_lua_function_defs(clean_code).items():
-        if any(re.search(r"\b" + re.escape(sym) + r"\b", fn_body) for sym in aware):
-            aware.add(fn_key)
-            aware.add(fn_key.split(".").pop().split(":").pop())
+        if server_lit_rx.search(fn_body) or any(re.search(r"\b" + re.escape(sym) + r"\b", fn_body) for sym in aware):
+            _register_world_symbol(fn_key)
 
     return aware
+
 
 def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, lua_suggestions):
     """Validates ZO_SavedVars:New* usage, manifest SavedVariables matching, and server-aware GetWorldName() separation."""
@@ -2370,12 +2503,15 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
     norm_fn = (file_name or "").replace("\\", "/")
     manifest_svs = _resolve_manifest_saved_variables_for_file(norm_fn, addon_ctx)
     owning_stem = _resolve_owning_addon_name(norm_fn, addon_ctx)
-    str_consts = _collect_addon_string_symbols(
-        [(norm_fn, clean_code)],
-        all_global_tables=(addon_ctx or {}).get("all_global_tables"),
-        manifest_stem=owning_stem,
+    str_consts = dict((addon_ctx or {}).get("string_symbols") or {})
+    str_consts.update(
+        _collect_addon_string_symbols(
+            [(norm_fn, clean_code)],
+            all_global_tables=(addon_ctx or {}).get("all_global_tables"),
+            manifest_stem=owning_stem,
+        )
     )
-    aware_syms = _collect_world_name_aware_symbols(clean_code)
+    aware_syms = set((addon_ctx or {}).get("world_aware_symbols") or ()) | _collect_world_name_aware_symbols(clean_code)
 
     sv_call_rx = re.compile(r"\bZO_SavedVars\s*:\s*(New[A-Za-z0-9_]*)\s*\(")
     sv_calls = []
@@ -2956,7 +3092,7 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, sv_suggestions)
     _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_issues)
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)
-    _check_lua_event_filters(content, raw_lines, sv_suggestions)
+    _check_lua_event_filters(content, raw_lines, sv_suggestions, addon_ctx=addon_ctx)
     _check_lua_libgroupbroadcast_ids(file_name, content, active_extract_dir, addon_ctx, lua_issues)
     _check_lua_global_variable_leaks(content, raw_lines, addon_ctx, lua_issues, move_to_table_hits=move_to_table_hits)
     lua_suggestions = sv_suggestions + _check_lua_global_tables_and_locals(
