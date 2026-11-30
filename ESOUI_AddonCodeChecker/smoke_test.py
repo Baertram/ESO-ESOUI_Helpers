@@ -2321,6 +2321,32 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertIn("redundant 'bagId' check in callback despite REGISTER_FILTER_BAG_ID=BAG_COMPANION_WORN", res)
             self.assertIn("(line 13)", res)
 
+    def test_46_single_file_long_global_reports_not_needed_instead_of_too_short(self):
+        from src import esoui_ram_index
+        from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            addon_dir = os.path.join(tmp_dir, "GTA")
+            os.makedirs(addon_dir, exist_ok=True)
+            with open(os.path.join(addon_dir, "GTA.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: Guild Trader Activity\n## APIVersion: 101051\nGTA.lua\n")
+
+            lua_long = "GuildTraderActivity = {}\n"
+            lua_short = "GTA = {}\n"
+            with open(os.path.join(addon_dir, "GTA.lua"), "w", encoding="utf-8") as lf:
+                lf.write(lua_long)
+
+            ctx = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_long = analyze_lua_file("GTA/GTA.lua", lua_long, tmp_dir, ctx)
+                res_short = analyze_lua_file("GTA/GTA.lua", lua_short, tmp_dir, ctx)
+
+            self.assertIn("Global Variable Pollution (missing 'local' for 'GuildTraderActivity')", res_long)
+            self.assertNotIn("Non-unique / too short global variable", res_long)
+            self.assertIn("Non-unique / too short global variable 'GTA'", res_short)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

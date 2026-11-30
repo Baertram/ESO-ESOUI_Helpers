@@ -2956,7 +2956,17 @@ def _check_lua_global_tables_and_locals(comment_free_lua, raw_lines, clean_lines
 
         norm_gt = re.sub(r"[^a-z0-9]", "", g_table.lower())
         has_addon_anchor = (not addon_ref_names) or matches_addon_acronym_or_anchor(g_table, addon_ref_names)
-        if len(g_table) < 6 or len(norm_gt) < 6 or not has_addon_anchor:
+        generic_global_names = {
+            "addon", "main", "core", "data", "config", "settings", "utils", "helper",
+            "init", "menu", "vars", "table", "global", "test", "debug", "mod", "plugin",
+        }
+        is_too_short_or_generic = (
+            len(g_table) < 6
+            or len(norm_gt) < 6
+            or not has_addon_anchor
+            or g_table.lower() in generic_global_names
+        )
+        if is_too_short_or_generic:
             lua_issues.append(
                 f"Non-unique / too short global variable '{g_table}' (line {def_ln}): (-- {orig_def})"
             )
