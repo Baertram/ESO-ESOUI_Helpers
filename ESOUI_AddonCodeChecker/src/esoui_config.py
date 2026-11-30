@@ -126,16 +126,22 @@ def _split_identifier_words(raw_name):
 
 
 def _is_acronym_of_words(acronym_norm, words):
-    """Returns True if acronym_norm (>= 4 chars) can be formed from ordered prefixes/initials of words."""
-    if not acronym_norm or len(acronym_norm) < 4 or len(words) < 2:
+    """Returns True if acronym_norm (>= 4 chars, or 3-letter initials across >= 3 words) matches ordered words."""
+    if not acronym_norm or len(words) < 2:
+        return False
+    if len(acronym_norm) < 3:
+        return False
+    if len(acronym_norm) == 3 and len(words) < 3:
         return False
     total_chars = sum(len(w) for w in words)
     if len(acronym_norm) >= total_chars:
         return False
 
+    min_words_needed = 3 if len(acronym_norm) == 3 else 2
+
     def _dfs(word_idx, pos, used_words):
         if pos == len(acronym_norm):
-            return used_words >= 2
+            return used_words >= min_words_needed
         if word_idx >= len(words):
             return False
         if _dfs(word_idx + 1, pos, used_words):

@@ -2329,24 +2329,34 @@ class TestEsouiModularSmoke(unittest.TestCase):
             addon_dir = os.path.join(tmp_dir, "GTA")
             os.makedirs(addon_dir, exist_ok=True)
             with open(os.path.join(addon_dir, "GTA.txt"), "w", encoding="utf-8") as mf:
-                mf.write("## Title: Guild Trader Activity\n## APIVersion: 101051\nGTA.lua\n")
+                mf.write("## Title: |c6666FFGTA|r\n## APIVersion: 101051\nGTA.lua\n")
 
             lua_long = "GuildTraderActivity = {}\n"
             lua_short = "GTA = {}\n"
             with open(os.path.join(addon_dir, "GTA.lua"), "w", encoding="utf-8") as lf:
                 lf.write(lua_long)
 
-            ctx = collect_addon_context(tmp_dir)
+            ctx_no_bindings = collect_addon_context(tmp_dir)
             with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
                 "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
             ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
-                res_long = analyze_lua_file("GTA/GTA.lua", lua_long, tmp_dir, ctx)
-                res_short = analyze_lua_file("GTA/GTA.lua", lua_short, tmp_dir, ctx)
+                res_long = analyze_lua_file("GTA/GTA.lua", lua_long, tmp_dir, ctx_no_bindings)
+                res_short = analyze_lua_file("GTA/GTA.lua", lua_short, tmp_dir, ctx_no_bindings)
 
             self.assertIn("Global Variable Pollution (missing 'local' for 'GuildTraderActivity')", res_long)
             self.assertNotIn("Non-unique / too short global variable", res_long)
             self.assertIn("Non-unique / too short global variable 'GTA'", res_short)
 
+            with open(os.path.join(addon_dir, "bindings.xml"), "w", encoding="utf-8") as bf:
+                bf.write("<Bindings/>\n")
+            ctx_with_bindings = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_bindings = analyze_lua_file("GTA/GTA.lua", lua_long, tmp_dir, ctx_with_bindings)
+
+            self.assertNotIn("Non-unique / too short global variable", res_bindings)
+            self.assertNotIn("Global Variable Pollution", res_bindings)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
