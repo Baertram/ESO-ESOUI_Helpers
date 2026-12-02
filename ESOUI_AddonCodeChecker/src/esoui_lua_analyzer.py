@@ -998,6 +998,7 @@ def collect_addon_context(extract_dir):
 
         bundled_sub_addons = set()
         manifest_dirs = {}
+        manifest_records = []
         saved_variables_by_dir = defaultdict(set)
         global_tables_by_file = defaultdict(set)
         lua_texts_for_dyn_g = []
@@ -1026,8 +1027,23 @@ def collect_addon_context(extract_dir):
                                 rel_mf_dir = ""
                             if rel_mf_dir not in manifest_dirs or lower_f.endswith(".addon"):
                                 manifest_dirs[rel_mf_dir] = mf_stem_exact
-                            if re.search(r"^\s*##\s*IsLibrary\s*:\s*true\b", sub_text, flags=re.MULTILINE | re.IGNORECASE):
+                            mf_is_lib = bool(
+                                re.search(r"^\s*##\s*IsLibrary\s*:\s*true\b", sub_text, flags=re.MULTILINE | re.IGNORECASE)
+                            )
+                            if mf_is_lib:
                                 is_library = True
+                            listed_luas = [
+                                ln.strip().replace("\\", "/")
+                                for ln in sub_text.splitlines()
+                                if ln.strip() and not ln.strip().startswith(("#", ";")) and ln.strip().lower().endswith(".lua")
+                            ]
+                            manifest_records.append({
+                                "dir": rel_mf_dir,
+                                "stem": mf_stem_exact,
+                                "is_library": mf_is_lib,
+                                "listed_luas": listed_luas,
+                                "in_libs_subdir": in_libs_subdir,
+                            })
                             for m_line in sub_text.splitlines():
                                 sv_match = re.match(r"^\s*##\s*SavedVariables\s*:\s*(.+)$", m_line.strip(), flags=re.IGNORECASE)
                                 if sv_match:
@@ -1242,6 +1258,52 @@ def collect_addon_context(extract_dir):
         else {}
     )
 
+    missing_addon_loaded_files = []
+    if extract_dir and os.path.exists(extract_dir):
+        reg_files_with_loaded = {
+            (r.get("file") or "").replace("\\", "/")
+            for r in ((addon_loaded_state or {}).get("registers") or [])
+        }
+        seen_mf_dirs = set()
+        for m_rec in manifest_records:
+            m_dir = m_rec["dir"]
+            if m_dir in seen_mf_dirs:
+                continue
+            seen_mf_dirs.add(m_dir)
+            if m_rec["is_library"]:
+                continue
+            if m_rec["in_libs_subdir"] and not m_dir:
+                continue
+            owned_luas = [
+                rp for rp, _ in lua_texts_for_dyn_g
+                if _resolve_owning_addon_name(rp, {"manifest_dirs": manifest_dirs}, fallback_stem=primary_mf_stem) == m_rec["stem"]
+                and not (
+                    any(p in ("lib", "libs", "libraries") for p in rp.replace("\\", "/").lower().split("/"))
+                    and not _has_owning_manifest_dir(rp, {"manifest_dirs": manifest_dirs})
+                )
+            ]
+            if not owned_luas:
+                continue
+            if any(ol in reg_files_with_loaded for ol in owned_luas):
+                continue
+            primary_lua = ""
+            stem_lua_name = f"{m_rec['stem'].lower()}.lua"
+            for ol in owned_luas:
+                if os.path.basename(ol).lower() == stem_lua_name:
+                    primary_lua = ol
+                    break
+            if not primary_lua and m_rec["listed_luas"]:
+                first_listed = m_rec["listed_luas"].__getitem__(0)
+                cand_rel = f"{m_dir}/{first_listed}".strip("/") if m_dir else first_listed
+                for ol in owned_luas:
+                    if ol.lower() == cand_rel.lower() or ol.lower().endswith("/" + first_listed.lower()):
+                        primary_lua = ol
+                        break
+            if not primary_lua:
+                primary_lua = sorted(owned_luas, key=lambda x: x.lower()).__getitem__(0)
+            if primary_lua and primary_lua not in missing_addon_loaded_files:
+                missing_addon_loaded_files.append(primary_lua)
+
     return {
         "string_symbols": addon_string_symbols,
         "world_aware_symbols": addon_world_aware_symbols,
@@ -1264,6 +1326,7 @@ def collect_addon_context(extract_dir):
         "global_tables_by_file": dict(global_tables_by_file),
         "addon_loaded_state": addon_loaded_state,
         "unreached_event_callbacks": unreached_ev_cb,
+        "missing_addon_loaded_files": missing_addon_loaded_files,
     }
 
 
@@ -3387,6 +3450,8 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_event_filters(content, raw_lines, sv_suggestions, addon_ctx=addon_ctx)
     norm_lua_rel = file_name.replace("\\", "/")
+    if norm_lua_rel in (addon_ctx.get("missing_addon_loaded_files") or ()):
+        lua_issues.append("EVENT_ADD_ON_LOADED missing")
     unreached_map = addon_ctx.get("unreached_event_callbacks")
     if unreached_map is None:
         unreached_map = _collect_unreached_event_callback_registrations(

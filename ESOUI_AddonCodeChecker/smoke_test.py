@@ -1146,6 +1146,29 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("EVENT_PLAYER_ACTIVATED", bp_part_ev)
             self.assertNotIn("LAM-PanelControlsCreated", bp_part_ev)
 
+            # Non-library addon without EVENT_ADD_ON_LOADED must report 'EVENT_ADD_ON_LOADED missing'
+            no_loaded_lua = "local x = 1\n"
+            with open(os.path.join(addon_dir, "HideFriendStatus.lua"), "w", encoding="utf-8") as lf:
+                lf.write(no_loaded_lua)
+            if os.path.exists(os.path.join(addon_dir, "Events.lua")):
+                os.remove(os.path.join(addon_dir, "Events.lua"))
+            ctx_no_ev = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_no_ev = analyze_lua_file("HideFriendStatus/HideFriendStatus.lua", no_loaded_lua, tmp_dir, ctx_no_ev)
+            self.assertIn("EVENT_ADD_ON_LOADED missing", res_no_ev)
+
+            # Library addon (## IsLibrary: True) without EVENT_ADD_ON_LOADED must NOT report it
+            with open(os.path.join(addon_dir, "HideFriendStatus.txt"), "w", encoding="utf-8") as mf:
+                mf.write("## Title: HideFriendStatus\n## IsLibrary: True\n## APIVersion: 101051\nHideFriendStatus.lua\n")
+            ctx_lib_no_ev = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_lib_no_ev = analyze_lua_file("HideFriendStatus/HideFriendStatus.lua", no_loaded_lua, tmp_dir, ctx_lib_no_ev)
+            self.assertNotIn("EVENT_ADD_ON_LOADED missing", res_lib_no_ev)
+
     def test_21_multi_drop_parsing_and_zip_before_txt_order(self):
         import esoui_codecheck
 
@@ -2219,8 +2242,13 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 mf.write("## Title: ALT Harvest Items\n## APIVersion: 101051\nALTHI.lua\nCatalog.lua\n")
 
             main_lua = (
-                "ALTHarvestItems = ALTHarvestItems or {}\n"
+                'ALTHarvestItems = ALTHarvestItems or { name = "ALTHI" }\n'
                 "local A = ALTHarvestItems\n"
+                "local function OnLoaded(_, addonName)\n"
+                "    if addonName ~= A.name then return end\n"
+                "    EVENT_MANAGER:UnregisterForEvent(A.name, EVENT_ADD_ON_LOADED)\n"
+                "end\n"
+                "EVENT_MANAGER:RegisterForEvent(A.name, EVENT_ADD_ON_LOADED, OnLoaded)\n"
             )
             cat_lua = (
                 "ALTHarvestItems = ALTHarvestItems or {}\n"
@@ -2239,8 +2267,9 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 res2 = analyze_lua_file("ALTHI/Catalog.lua", cat_lua, tmp_dir, ctx)
 
             self.assertNotIn("Non-unique / too short global variable", res1)
+            self.assertNotIn("EVENT_ADD_ON_LOADED missing", res1)
+            self.assertNotIn("[STATUS] FAIL", res1)
             self.assertNotIn("Non-unique / too short global variable", res2)
-            self.assertIn("[STATUS] PASS", res1)
             self.assertIn("[STATUS] PASS", res2)
 
     def test_43_local_alias_and_intermediate_table_addon_loaded_wpama(self):
