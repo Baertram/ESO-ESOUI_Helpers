@@ -1498,29 +1498,18 @@ def _extract_all_lua_function_defs(clean_lua, owner_tables=None):
     if not clean_lua:
         return defs
 
+    code_no_str = strip_lua_strings_preserve_lines(clean_lua)
     table_ranges = []
     tbl_rx = re.compile(r'\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{')
-    for tm in tbl_rx.finditer(clean_lua):
+    for tm in tbl_rx.finditer(code_no_str):
         tbl_name = tm.group(1)
         brace_pos = tm.end() - 1
         depth = 0
-        in_q = None
-        esc = False
         end_brace = -1
-        max_tbl_end = min(len(clean_lua), brace_pos + 32768)
+        max_tbl_end = min(len(code_no_str), brace_pos + 32768)
         for idx in range(brace_pos, max_tbl_end):
-            ch = clean_lua.__getitem__(idx)
-            if in_q:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == in_q:
-                    in_q = None
-                continue
-            if ch in ('"', "'"):
-                in_q = ch
-            elif ch == "{":
+            ch = code_no_str.__getitem__(idx)
+            if ch == "{":
                 depth += 1
             elif ch == "}":
                 depth -= 1
@@ -1545,22 +1534,22 @@ def _extract_all_lua_function_defs(clean_lua, owner_tables=None):
         short_fn = full_name.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
         defs.setdefault(short_fn, (params, body, start_ln, end_ln))
 
-    for fm in re.finditer(r'\b(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(', clean_lua):
+    for fm in re.finditer(r'\b(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(', code_no_str):
         full_fn = fm.group(1)
-        params, body = _extract_lua_function_body_from_offset(clean_lua, fm.start())
+        params, body = _extract_lua_function_body_from_offset(code_no_str, fm.start())
         if ":" in full_fn and "self" not in params:
             params = ["self"] + list(params)
-        start_ln = clean_lua.count("\n", 0, fm.start()) + 1
+        start_ln = code_no_str.count("\n", 0, fm.start()) + 1
         end_ln = start_ln + body.count("\n")
         _store_def(full_fn, params, body, start_ln, end_ln)
 
-    for fm2 in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*function\s*\(', clean_lua):
+    for fm2 in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*function\s*\(', code_no_str):
         lhs_name = fm2.group(1)
-        fn_kw_pos = clean_lua.find("function", fm2.start())
+        fn_kw_pos = code_no_str.find("function", fm2.start())
         if fn_kw_pos == -1:
             continue
-        params, body = _extract_lua_function_body_from_offset(clean_lua, fn_kw_pos)
-        start_ln = clean_lua.count("\n", 0, fm2.start()) + 1
+        params, body = _extract_lua_function_body_from_offset(code_no_str, fn_kw_pos)
+        start_ln = code_no_str.count("\n", 0, fm2.start()) + 1
         end_ln = start_ln + body.count("\n")
         if "." in lhs_name:
             _store_def(lhs_name, params, body, start_ln, end_ln)
@@ -1569,13 +1558,17 @@ def _extract_all_lua_function_defs(clean_lua, owner_tables=None):
             for owner in _find_enclosing_tables(fm2.start()):
                 defs[f"{owner}.{lhs_name}"] = (params, body, start_ln, end_ln)
 
-    for fm3 in re.finditer(r'\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']\s*\]\s*=\s*function\s*\(', clean_lua):
-        key_name = fm3.group(1)
-        fn_kw_pos = clean_lua.find("function", fm3.start())
+    for fm3 in re.finditer(r'\[\s*""\s*\]\s*=\s*function\s*\(', code_no_str):
+        orig_seg = clean_lua[fm3.start():fm3.start() + 80]
+        km3 = re.match(r'\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']\s*\]', orig_seg)
+        if not km3:
+            continue
+        key_name = km3.group(1)
+        fn_kw_pos = code_no_str.find("function", fm3.start())
         if fn_kw_pos == -1:
             continue
-        params, body = _extract_lua_function_body_from_offset(clean_lua, fn_kw_pos)
-        start_ln = clean_lua.count("\n", 0, fm3.start()) + 1
+        params, body = _extract_lua_function_body_from_offset(code_no_str, fn_kw_pos)
+        start_ln = code_no_str.count("\n", 0, fm3.start()) + 1
         end_ln = start_ln + body.count("\n")
         defs.setdefault(key_name, (params, body, start_ln, end_ln))
         for owner in _find_enclosing_tables(fm3.start()):
