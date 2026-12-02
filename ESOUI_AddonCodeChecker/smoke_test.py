@@ -541,6 +541,9 @@ class TestEsouiModularSmoke(unittest.TestCase):
             file1_src = "Teleport = Teleport or {}\nfunction Teleport.Load(id, options)\n    options = options or {}\nend\n"
             file2_src = (
                 "local dungeons, sortedDungeons, wayshrines, houseNodeIndices, wayshrinesByZoneIndexPoiIndex\n"
+                "local folderRowMenu, homeRowMenu\n"
+                "function folderRowMenu(row) end\n"
+                "function homeRowMenu(row) end\n"
                 "function Teleport.Init()\n"
                 "    wayshrines = {}\n"
                 "    houseNodeIndices = {}\n"
@@ -563,7 +566,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
 
             self.assertNotIn("Multiple Global Addon Tables", res1)
             self.assertNotIn("Multiple Global Addon Tables", res2)
-
+            self.assertNotIn("Global Function Pollution", res2)
+            self.assertNotIn("homeRowMenu", res2)
 
     def test_11_missing_local_reference_to_addon_or_lib_global(self):
         from src import esoui_ram_index
@@ -1102,6 +1106,44 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("EVENT_ADD_ON_LOADED addonName", res_good)
             self.assertNotIn("EVENT_ADD_ON_LOADED check", res_good)
             self.assertNotIn("EVENT_ADD_ON_LOADED missing", res_good)
+
+            callgraph_main = (
+                'local MiniMap = { name = "MiniMap" }\n'
+                'function MiniMap.OnPlayerActivated()\n'
+                '    EVENT_MANAGER:RegisterForEvent("MiniMap", EVENT_PLAYER_COMBAT_STATE, function() end)\n'
+                'end\n'
+                'function MiniMap.Init(event, addonName)\n'
+                '    if addonName ~= MiniMap.name then return end\n'
+                '    EVENT_MANAGER:UnregisterForEvent(MiniMap.name, EVENT_ADD_ON_LOADED)\n'
+                '    MiniMap.RegisterEvents()\n'
+                'end\n'
+                'EVENT_MANAGER:RegisterForEvent(MiniMap.name, EVENT_ADD_ON_LOADED, MiniMap.Init)\n'
+            )
+            callgraph_events = (
+                'function MiniMap.RegisterEvents()\n'
+                '    EVENT_MANAGER:RegisterForEvent("MiniMap", EVENT_PLAYER_ACTIVATED, MiniMap.OnPlayerActivated)\n'
+                '    CALLBACK_MANAGER:RegisterCallback("LAM-PanelControlsCreated", function() end)\n'
+                'end\n'
+                'EVENT_MANAGER:RegisterForEvent("MiniMap", EVENT_ZONE_CHANGED, function() end)\n'
+                'CALLBACK_MANAGER:RegisterCallback("LAM-PanelOpened", function() end)\n'
+            )
+            with open(os.path.join(addon_dir, "HideFriendStatus.lua"), "w", encoding="utf-8") as lf:
+                lf.write(callgraph_main)
+            with open(os.path.join(addon_dir, "Events.lua"), "w", encoding="utf-8") as ef:
+                ef.write(callgraph_events)
+            ctx_cg = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_cg_main = analyze_lua_file("HideFriendStatus/HideFriendStatus.lua", callgraph_main, tmp_dir, ctx_cg)
+                res_cg_ev = analyze_lua_file("HideFriendStatus/Events.lua", callgraph_events, tmp_dir, ctx_cg)
+
+            self.assertNotIn("Callbacks/Events not registered from EVENT_ADD_ON_LOADED", res_cg_main)
+            self.assertIn('5: "MiniMap", EVENT_ZONE_CHANGED', res_cg_ev)
+            self.assertIn('6: "LAM-PanelOpened", Callback', res_cg_ev)
+            bp_part_ev = next(iter(res_cg_ev.split("=== UNVERIFIED GLOBALS ===")))
+            self.assertNotIn("EVENT_PLAYER_ACTIVATED", bp_part_ev)
+            self.assertNotIn("LAM-PanelControlsCreated", bp_part_ev)
 
     def test_21_multi_drop_parsing_and_zip_before_txt_order(self):
         import esoui_codecheck
