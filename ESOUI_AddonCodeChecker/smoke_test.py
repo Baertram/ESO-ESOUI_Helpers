@@ -1115,7 +1115,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 'function MiniMap.Init(event, addonName)\n'
                 '    if addonName ~= MiniMap.name then return end\n'
                 '    EVENT_MANAGER:UnregisterForEvent(MiniMap.name, EVENT_ADD_ON_LOADED)\n'
-                '    MiniMap.RegisterEvents()\n'
+                '    do local tmpGuard = true end\n'
+                '    zo_callLater(MiniMap.RegisterEvents, 10)\n'
                 'end\n'
                 'EVENT_MANAGER:RegisterForEvent(MiniMap.name, EVENT_ADD_ON_LOADED, MiniMap.Init)\n'
             )

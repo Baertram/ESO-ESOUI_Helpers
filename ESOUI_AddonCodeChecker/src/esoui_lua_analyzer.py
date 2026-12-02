@@ -1232,6 +1232,16 @@ def collect_addon_context(extract_dir):
         else None
     )
 
+    unreached_ev_cb = (
+        _collect_unreached_event_callback_registrations(
+            lua_texts_for_dyn_g,
+            all_global_tables,
+            addon_ctx={"manifest_dirs": manifest_dirs},
+        )
+        if extract_dir and os.path.exists(extract_dir)
+        else {}
+    )
+
     return {
         "string_symbols": addon_string_symbols,
         "world_aware_symbols": addon_world_aware_symbols,
@@ -1253,15 +1263,7 @@ def collect_addon_context(extract_dir):
         "saved_variables_by_dir": {k: set(v) for k, v in saved_variables_by_dir.items()},
         "global_tables_by_file": dict(global_tables_by_file),
         "addon_loaded_state": addon_loaded_state,
-        "unreached_event_callbacks": (
-            _collect_unreached_event_callback_registrations(
-                lua_texts_for_dyn_g,
-                all_global_tables,
-                addon_ctx={"manifest_dirs": manifest_dirs},
-            )
-            if extract_dir and os.path.exists(extract_dir)
-            else {}
-        ),
+        "unreached_event_callbacks": unreached_ev_cb,
     }
 
 
@@ -1459,14 +1461,25 @@ def _extract_lua_function_body_from_offset(text, func_start_pos):
     if params_raw is None:
         return [], ""
     params = [p.strip() for p in params_raw.split(",") if p.strip()]
-    token_rx = re.compile(r"\b(function|if|for|while|repeat|end|until)\b")
+    token_rx = re.compile(r"\b(function|if|for|while|repeat|do|end|until)\b")
     depth = 1
+    in_loop_hdr = False
     body_start = close_paren + 1
     for tm in token_rx.finditer(text, body_start):
         tok = tm.group(1)
-        if tok in ("function", "if", "for", "while", "repeat"):
+        if tok in ("for", "while"):
+            depth += 1
+            in_loop_hdr = True
+        elif tok == "do":
+            if in_loop_hdr:
+                in_loop_hdr = False
+            else:
+                depth += 1
+        elif tok in ("function", "if", "repeat"):
             depth += 1
         elif tok in ("end", "until"):
+            if tok == "end":
+                in_loop_hdr = False
             depth -= 1
             if depth == 0:
                 return params, text[body_start:tm.start()]
@@ -1494,9 +1507,9 @@ def _extract_all_lua_function_defs(clean_lua, owner_tables=None):
         in_q = None
         esc = False
         end_brace = -1
-        for idx, ch in enumerate(clean_lua):
-            if idx < brace_pos:
-                continue
+        max_tbl_end = min(len(clean_lua), brace_pos + 32768)
+        for idx in range(brace_pos, max_tbl_end):
+            ch = clean_lua.__getitem__(idx)
             if in_q:
                 if esc:
                     esc = False
@@ -1889,7 +1902,8 @@ def _collect_addon_string_symbols(lua_texts_by_rel_path, all_global_tables=None,
             brace_start = tm.end() - 1
             depth = 0
             end_b = -1
-            for idx in range(brace_start, len(clean_lua)):
+            max_scan_end = min(len(clean_lua), brace_start + 32768)
+            for idx in range(brace_start, max_scan_end):
                 ch = clean_lua.__getitem__(idx)
                 if ch == "{":
                     depth += 1
@@ -1898,7 +1912,7 @@ def _collect_addon_string_symbols(lua_texts_by_rel_path, all_global_tables=None,
                     if depth == 0:
                         end_b = idx
                         break
-            if end_b > brace_start:
+            if end_b > brace_start and (end_b - brace_start) <= 32768:
                 body = clean_lua[brace_start + 1:end_b]
                 for fm in rx_tbl_field.finditer(body):
                     k_name, v_str = fm.group(1), fm.group(2)
@@ -2110,7 +2124,8 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
             in_q = None
             esc = False
             b_end = -1
-            for idx_c in range(b_start, len(clean_lua)):
+            max_c_end = min(len(clean_lua), b_start + 32768)
+            for idx_c in range(b_start, max_c_end):
                 ch = clean_lua[idx_c]
                 if in_q:
                     if esc:
@@ -2129,7 +2144,7 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
                     if depth == 0:
                         b_end = idx_c
                         break
-            if b_end > b_start:
+            if b_end > b_start and (b_end - b_start) <= 32768:
                 enclosing_owner_spans.append((b_start, b_end, owner_tbl))
 
         for fm_self in re.finditer(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_.]*)\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*\(", clean_lua):
@@ -2203,26 +2218,46 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
 
 def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_global_tables=None, addon_ctx=None):
     """Finds RegisterForEvent/RegisterCallback calls not reachable from EVENT_ADD_ON_LOADED or EVENT_ADDONS_LOADED."""
-    reg_ev_rx = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_.:()]*\s*:\s*)?RegisterForEvent\s*\(")
-    reg_cb_rx = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_.:()]*\s*:\s*)?RegisterCallback\s*\(")
+    reg_ev_rx = re.compile(r"\bRegisterForEvent\s*\(")
+    reg_cb_rx = re.compile(r"\bRegisterCallback\s*\(")
     call_rx = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.:]*)\s*\(")
+    call_later_rx = re.compile(r"\bzo_callLater\s*\(")
     alias_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)(?!\s*[.:\[(])\b")
 
+    from collections import deque as _deque
+
     func_nodes = {}
+    node_file_map = {}
     short_to_nodes = defaultdict(set)
     file_aliases = {}
+    defs_by_file = {}
     root_func_nodes = set()
+    reachable_nodes = set()
     root_inline_bodies = []
+    seen_inline_bodies = set()
     all_registrations = []
 
-    def _register_node(node_id, body_txt, owner_tbl=""):
+    def _append_inline_body(r_path, r_owner, r_body, start_ln=0, end_ln=0):
+        if not r_body or len(root_inline_bodies) >= 256:
+            return
+        sig = (r_path, r_owner, start_ln, end_ln, hash(r_body))
+        if sig not in seen_inline_bodies:
+            seen_inline_bodies.add(sig)
+            root_inline_bodies.append((r_path, r_owner, r_body, start_ln, end_ln))
+
+    def _register_node(node_id, body_txt, owner_tbl="", rel_f=""):
         func_nodes[node_id] = (body_txt, owner_tbl)
+        if rel_f:
+            node_file_map[node_id] = rel_f
         short_n = node_id.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
         short_to_nodes[short_n].add(node_id)
 
     def _resolve_callees(expr, rel_path, self_owner=""):
         clean_e = (expr or "").strip()
         if not clean_e:
+            return set()
+        quick_short = clean_e.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
+        if quick_short not in short_to_nodes and clean_e not in func_nodes:
             return set()
         aliases = file_aliases.get(rel_path) or {}
         candidates = {clean_e}
@@ -2264,15 +2299,37 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             aliases[am.group(1)] = am.group(2)
         file_aliases[rel_path] = aliases
 
-        for fn_key, (_, body, _, _) in _extract_all_lua_function_defs(clean_lua, all_global_tables).items():
+        extracted_defs = _extract_all_lua_function_defs(clean_lua, all_global_tables)
+        defs_by_file[rel_path] = extracted_defs
+        for fn_key, (_, body, _, _) in extracted_defs.items():
             owner_t = re.split(r"[.:]", fn_key, maxsplit=1).__getitem__(0) if ("." in fn_key or ":" in fn_key) else ""
             if "." in fn_key or ":" in fn_key:
-                _register_node(fn_key, body, owner_t)
+                _register_node(fn_key, body, owner_t, rel_path)
             else:
-                _register_node(f"{rel_path}::{fn_key}", body, "")
+                _register_node(f"{rel_path}::{fn_key}", body, "", rel_path)
                 short_to_nodes[fn_key].add(f"{rel_path}::{fn_key}")
 
-    def _scan_body_for_registrations(body_txt, rel_path, self_owner, target_queue):
+    def _scan_body_for_registrations(body_txt, rel_path, self_owner, target_queue, base_start_ln=0):
+        for m in call_later_rx.finditer(body_txt):
+            args_raw, _ = _extract_balanced_call_args(body_txt, m.end() - 1)
+            if not args_raw:
+                continue
+            args = _split_top_level_lua_args(args_raw)
+            if not args:
+                continue
+            cb_expr = next(iter(args)).strip()
+            if cb_expr.startswith("function"):
+                fn_off = body_txt.find("function", m.end() - 1)
+                if fn_off != -1:
+                    _, sub_body = _extract_lua_function_body_from_offset(body_txt, fn_off)
+                    sub_s = (base_start_ln + body_txt.count("\n", 0, fn_off)) if base_start_ln > 0 else 0
+                    sub_e = (sub_s + sub_body.count("\n")) if sub_s > 0 else 0
+                    _append_inline_body(rel_path, self_owner, sub_body, sub_s, sub_e)
+            else:
+                for nid in _resolve_callees(cb_expr, rel_path, self_owner):
+                    if nid not in reachable_nodes:
+                        reachable_nodes.add(nid)
+                        target_queue.append(nid)
         for m in reg_ev_rx.finditer(body_txt):
             args_raw, _ = _extract_balanced_call_args(body_txt, m.end() - 1)
             if not args_raw:
@@ -2285,10 +2342,14 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
                 fn_off = body_txt.find("function", m.end() - 1)
                 if fn_off != -1:
                     _, sub_body = _extract_lua_function_body_from_offset(body_txt, fn_off)
-                    root_inline_bodies.append((rel_path, self_owner, sub_body))
+                    sub_s = (base_start_ln + body_txt.count("\n", 0, fn_off)) if base_start_ln > 0 else 0
+                    sub_e = (sub_s + sub_body.count("\n")) if sub_s > 0 else 0
+                    _append_inline_body(rel_path, self_owner, sub_body, sub_s, sub_e)
             else:
                 for nid in _resolve_callees(cb_expr, rel_path, self_owner):
-                    target_queue.append(nid)
+                    if nid not in reachable_nodes:
+                        reachable_nodes.add(nid)
+                        target_queue.append(nid)
         for m in reg_cb_rx.finditer(body_txt):
             args_raw, _ = _extract_balanced_call_args(body_txt, m.end() - 1)
             if not args_raw:
@@ -2301,10 +2362,14 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
                 fn_off = body_txt.find("function", m.end() - 1)
                 if fn_off != -1:
                     _, sub_body = _extract_lua_function_body_from_offset(body_txt, fn_off)
-                    root_inline_bodies.append((rel_path, self_owner, sub_body))
+                    sub_s = (base_start_ln + body_txt.count("\n", 0, fn_off)) if base_start_ln > 0 else 0
+                    sub_e = (sub_s + sub_body.count("\n")) if sub_s > 0 else 0
+                    _append_inline_body(rel_path, self_owner, sub_body, sub_s, sub_e)
             else:
                 for nid in _resolve_callees(cb_expr, rel_path, self_owner):
-                    target_queue.append(nid)
+                    if nid not in reachable_nodes:
+                        reachable_nodes.add(nid)
+                        target_queue.append(nid)
 
     for rel_path, clean_lua in lua_texts_by_rel_path:
         rel_parts = [p.lower() for p in rel_path.replace("\\", "/").split("/")]
@@ -2326,7 +2391,9 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
                     fn_off = clean_lua.find("function", m.end() - 1)
                     if fn_off != -1:
                         _, inl_body = _extract_lua_function_body_from_offset(clean_lua, fn_off)
-                        root_inline_bodies.append((rel_path, "", inl_body))
+                        inl_s = clean_lua.count("\n", 0, fn_off) + 1
+                        inl_e = inl_s + inl_body.count("\n")
+                        _append_inline_body(rel_path, "", inl_body, inl_s, inl_e)
                 else:
                     root_func_nodes.update(_resolve_callees(cb_arg, rel_path))
             else:
@@ -2346,67 +2413,65 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
     if not all_registrations:
         return {}
 
-    reachable_nodes = set(root_func_nodes)
-    queue = list(root_func_nodes)
+    node_start_ln_map = {}
+    for rel_path, extracted_defs in defs_by_file.items():
+        for fn_key, (_, _, s_ln, _) in extracted_defs.items():
+            node_start_ln_map[fn_key] = s_ln
+            node_start_ln_map[f"{rel_path}::{fn_key}"] = s_ln
+
+    reachable_nodes.update(root_func_nodes)
+    queue = _deque(root_func_nodes)
     processed_inline_idx = 0
 
     while queue or processed_inline_idx < len(root_inline_bodies):
         while processed_inline_idx < len(root_inline_bodies):
-            inl_file, inl_owner, inl_body = root_inline_bodies.__getitem__(processed_inline_idx)
+            inl_file, inl_owner, inl_body, inl_s, inl_e = root_inline_bodies.__getitem__(processed_inline_idx)
             processed_inline_idx += 1
             for cm in call_rx.finditer(inl_body):
-                for target_nid in _resolve_callees(cm.group(1), inl_file, inl_owner):
+                callee_raw = cm.group(1)
+                if callee_raw in LUA_KEYWORDS:
+                    continue
+                for target_nid in _resolve_callees(callee_raw, inl_file, inl_owner):
                     if target_nid not in reachable_nodes:
                         reachable_nodes.add(target_nid)
                         queue.append(target_nid)
-            _scan_body_for_registrations(inl_body, inl_file, inl_owner, queue)
+            _scan_body_for_registrations(inl_body, inl_file, inl_owner, queue, base_start_ln=inl_s)
 
         if not queue:
             break
-        curr_nid = queue.pop(0)
+        curr_nid = queue.popleft()
         reachable_nodes.add(curr_nid)
         body_txt, self_owner = func_nodes.get(curr_nid, ("", ""))
-        rel_f = curr_nid.split("::", 1).__getitem__(0) if "::" in curr_nid else ""
-        if not rel_f:
-            for rp, cl in lua_texts_by_rel_path:
-                if curr_nid.split(".", 1).__getitem__(0).split(":", 1).__getitem__(0) in cl:
-                    rel_f = rp
-                    break
+        rel_f = node_file_map.get(curr_nid) or (curr_nid.split("::", 1).__getitem__(0) if "::" in curr_nid else "")
+        curr_s_ln = node_start_ln_map.get(curr_nid, 0)
         for cm in call_rx.finditer(body_txt):
-            for target_nid in _resolve_callees(cm.group(1), rel_f, self_owner):
+            callee_raw = cm.group(1)
+            if callee_raw in LUA_KEYWORDS:
+                continue
+            for target_nid in _resolve_callees(callee_raw, rel_f, self_owner):
                 if target_nid not in reachable_nodes:
                     reachable_nodes.add(target_nid)
                     queue.append(target_nid)
-        _scan_body_for_registrations(body_txt, rel_f, self_owner, queue)
+        _scan_body_for_registrations(body_txt, rel_f, self_owner, queue, base_start_ln=curr_s_ln)
 
     reachable_spans_by_file = defaultdict(list)
-    for inl_file, _, inl_body in root_inline_bodies:
-        if inl_file and inl_body:
-            reachable_spans_by_file[inl_file].append(inl_body)
+    for inl_file, _, _, inl_s, inl_e in root_inline_bodies:
+        if inl_file and inl_s > 0 and inl_e >= inl_s:
+            reachable_spans_by_file[inl_file].append((inl_s, inl_e))
 
-    for rel_path, clean_lua in lua_texts_by_rel_path:
-        for fn_key, (_, body, s_ln, e_ln) in _extract_all_lua_function_defs(clean_lua, all_global_tables).items():
+    for rel_path, extracted_defs in defs_by_file.items():
+        for fn_key, (_, body, s_ln, e_ln) in extracted_defs.items():
             if fn_key in reachable_nodes or f"{rel_path}::{fn_key}" in reachable_nodes:
                 reachable_spans_by_file[rel_path].append((s_ln, e_ln))
-
     unreached_by_file = defaultdict(list)
     for rel_path, ln, _, _, label_txt in all_registrations:
-        is_reached = False
-        for span in reachable_spans_by_file.get(rel_path, ()):
-            if isinstance(span, tuple):
-                if span.__getitem__(0) <= ln <= span.__getitem__(1):
-                    is_reached = True
-                    break
-            elif isinstance(span, str) and label_txt.split(",", 1).__getitem__(0).strip() in span:
-                is_reached = True
-                break
+        is_reached = any(s_ln <= ln <= e_ln for s_ln, e_ln in reachable_spans_by_file.get(rel_path, ()))
         if not is_reached:
             entry_str = f"{ln}: {label_txt}"
             if entry_str not in unreached_by_file[rel_path]:
                 unreached_by_file[rel_path].append(entry_str)
 
     return dict(unreached_by_file)
-
 
 def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues):
     """Validates EVENT_ADD_ON_LOADED Register/Unregister pairs, callback parameter 2, and case-sensitive addon name check."""
@@ -2698,7 +2763,8 @@ def _collect_world_name_aware_symbols(clean_code):
         for m in assign_rx.finditer(clean_code):
             lhs = m.group(1).strip()
             rhs = m.group(2).strip()
-            if server_lit_rx.search(rhs) or any(re.search(r"\b" + re.escape(sym) + r"\b", rhs) for sym in aware):
+            rhs_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_.]*\b", rhs))
+            if server_lit_rx.search(rhs) or bool(rhs_tokens & aware):
                 before_len = len(aware)
                 _register_world_symbol(lhs)
                 if len(aware) > before_len:
@@ -2707,7 +2773,8 @@ def _collect_world_name_aware_symbols(clean_code):
             break
 
     for fn_key, (_, fn_body, _, _) in _extract_all_lua_function_defs(clean_code).items():
-        if server_lit_rx.search(fn_body) or any(re.search(r"\b" + re.escape(sym) + r"\b", fn_body) for sym in aware):
+        body_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_.]*\b", fn_body))
+        if server_lit_rx.search(fn_body) or bool(body_tokens & aware):
             _register_world_symbol(fn_key)
 
     return aware
@@ -3196,11 +3263,12 @@ def _check_lua_global_tables_and_locals(comment_free_lua, raw_lines, clean_lines
             aliased_globals_in_file.add(g_table)
 
         direct_usage_lines = []
-        member_access_pattern = re.compile(r'\b' + re.escape(g_table) + r'(?:\.[A-Za-z_][A-Za-z0-9_]*|:[A-Za-z_][A-Za-z0-9_]*|\[)')
-        for idx, c_line in enumerate(clean_lines_list, 1):
-            if member_access_pattern.search(strip_lua_strings_preserve_lines(c_line)):
-                orig_line = raw_lines[idx - 1].strip() if (idx - 1) < len(raw_lines) else ""
-                direct_usage_lines.append((idx, orig_line))
+        if local_alias:
+            member_access_pattern = re.compile(r'\b' + re.escape(g_table) + r'(?:\.[A-Za-z_][A-Za-z0-9_]*|:[A-Za-z_][A-Za-z0-9_]*|\[)')
+            for idx, s_line in enumerate(lua_no_str_local.splitlines(), 1):
+                if member_access_pattern.search(s_line):
+                    orig_line = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
+                    direct_usage_lines.append((idx, orig_line))
 
         if not is_legitimate_global:
             polluted_globals_in_file.add(g_table)
