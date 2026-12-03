@@ -2454,7 +2454,7 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
         extracted_defs = _extract_all_lua_function_defs(clean_lua, all_global_tables)
         defs_by_file[rel_path] = extracted_defs
         for fn_key, (_, body, _, _) in extracted_defs.items():
-            owner_t = re.split(r"[.:]", fn_key, maxsplit=1).__getitem__(0) if ("." in fn_key or ":" in fn_key) else ""
+            owner_t = fn_key.replace(":", ".").rsplit(".", 1).__getitem__(0) if ("." in fn_key or ":" in fn_key) else ""
             if "." in fn_key or ":" in fn_key:
                 _register_node(fn_key, body, owner_t, rel_path)
             else:

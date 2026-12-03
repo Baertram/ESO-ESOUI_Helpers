@@ -168,6 +168,31 @@ class TestEsouiModularSmoke(unittest.TestCase):
 
         self.assertTrue(is_discontinued_or_outdated({"id": 3864, "title": "pChat Gamepad", "categoryId": 157}))
         self.assertFalse(is_discontinued_or_outdated({"id": 630, "title": "FCO ItemSaver", "categoryId": 24}))
+
+        from src import esoui_ai_and_report
+        processed_batches = []
+        with patch.object(
+            esoui_ai_and_report, "get_last_updated_addons", return_value=(sample_v4, sample_v4)
+        ), patch.object(
+            esoui_ai_and_report,
+            "_process_addon_entries_in_chunks",
+            side_effect=lambda entries, mode_label, **kw: processed_batches.append(
+                ([r for r, _ in entries], [str(e["id"]) for _, e in entries], mode_label)
+            ),
+        ):
+            # Single match in top updates -> auto-checked immediately without prompt
+            ok_single = esoui_ai_and_report.handle_last_command("FCO Accessibility")
+            self.assertTrue(ok_single)
+            self.assertEqual(processed_batches.__getitem__(-1), ([3], ["3586"], "last FCO Accessibility [#3]"))
+
+            # Multiple matches in top updates -> interactive selection
+            ok_multi = esoui_ai_and_report.handle_last_command("author Baertram", auto_select_spec="2")
+            self.assertTrue(ok_multi)
+            self.assertEqual(processed_batches.__getitem__(-1), ([2], ["2343"], "last author Baertram [2]"))
+
+            # Zero matches -> returns False cleanly
+            ok_none = esoui_ai_and_report.handle_last_command("NonExistentAddonXYZ")
+            self.assertFalse(ok_none)
     def test_04_analyzers_leaks_and_grouped_bbcode_report(self):
         from src import esoui_filelist_search, esoui_ram_index
         from src.esoui_ai_and_report import (

@@ -243,7 +243,7 @@ def handle_input(user_input, force_download=False):
         f"{C.RED}-> Error: Invalid input. Supported inputs are:\n"
         f"   - ESOUI download/info URL: {ESO_ADDON_DOWNLOADLINK_SEARCH_PREFIX}<addonId> (or {ESO_ADDON_DOWNLOADLINK_REPLACE_PREFIX}<addonId>/)\n"
         f"   - Direct addon ID command: 'dl <addonId>' (e.g. 'dl 5026')\n"
-        f"   - Latest Live Addons (1..{ESOUI_LATEST_MAX_ITEMS}): 'last <spec>' (e.g. 'last 5', 'last 2-5', 'last 1, 3, 7, 10-20')\n"
+        f"   - Latest Live Addons (1..{ESOUI_LATEST_MAX_ITEMS}): 'last <spec | query | dep ... | author ... | api ...>' (e.g. 'last 2-5', 'last SimpleDPS')\n"
         f"   - Search Addons / Deps / Author / API: 'search <q1, q2>', 'search dep <d1, d2>', 'search author <a1, a2>', or 'search api <v1, !v2>'\n"
         f"   - Repeat previous check command: 'repeat', 'repeat dl', or 'repeat search'\n"
         f"   - Optional 'force ' prefix to bypass filelist/ZIP cache (e.g. 'force dl 5026', 'force last 1-3', 'force search Lib', 'force repeat')\n"

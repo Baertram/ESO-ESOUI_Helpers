@@ -240,6 +240,151 @@ def process_latest_filelist_in_chunks(selected_ranks, raw_spec_label=None, chunk
     )
 
 
+def handle_last_command(raw_last_args, force_download=False, auto_select_spec=None):
+    """
+    Handles 'last <spec>' (numbers/ranges 1..200) AND 'last <search_query>'
+    (supports all search modes: all, dep, author, api within the top 200 live updates).
+    Auto-checks if exactly 1 match is found; prompts for selection if >= 2 matches are found.
+    Returns True if a check was executed, False on validation error or cancellation.
+    """
+    spec_part = (raw_last_args or "").strip()
+    if not spec_part:
+        print(
+            f"{C.RED}-> Error: Missing parameter for 'last'. Examples:\n"
+            f"   - last 5 | last 2-5 | last 1, 3, 7, 10-20\n"
+            f"   - last SimpleDPS | last dep LibAddonMenu-2.0 | last author Baertram | last api !101051{C.RESET}"
+        )
+        return False
+
+    if re.match(r'^[\d,\s-]+$', spec_part):
+        selected_ranks, err_msg = parse_last_selection_spec(spec_part, ESOUI_LATEST_MAX_ITEMS)
+        if err_msg:
+            print(f"{C.RED}-> Error: {err_msg}{C.RESET}")
+            return False
+        process_latest_filelist_in_chunks(selected_ranks, spec_part, force_download=force_download)
+        return True
+
+    query_part = spec_part
+    search_mode = "all"
+    mode_prefix = ""
+    if re.match(r'^dep(?:\s+|$)', query_part, flags=re.IGNORECASE):
+        search_mode = "dep"
+        mode_prefix = "dep "
+        query_part = query_part[3:].strip()
+        if not query_part:
+            print(f"{C.RED}-> Error: Missing dependency name(s) after 'last dep'. Example: 'last dep LibAddonMenu-2.0'{C.RESET}")
+            return False
+    elif re.match(r'^author(?:\s+|$)', query_part, flags=re.IGNORECASE):
+        search_mode = "author"
+        mode_prefix = "author "
+        query_part = query_part[6:].strip()
+        if not query_part:
+            print(f"{C.RED}-> Error: Missing author name(s) after 'last author'. Example: 'last author Baertram'{C.RESET}")
+            return False
+    elif re.match(r'^api(?:\s+|$)', query_part, flags=re.IGNORECASE):
+        search_mode = "api"
+        mode_prefix = "api "
+        query_part = query_part[3:].strip()
+        if not query_part:
+            print(f"{C.RED}-> Error: Missing API version(s) after 'last api'. Example: 'last api 101051' or 'last api !101051'{C.RESET}")
+            return False
+
+    try:
+        _, top_items = get_last_updated_addons(spec="", limit=ESOUI_LATEST_MAX_ITEMS, force=force_download)
+    except Exception as e:
+        print(f"{C.RED}[ERROR] Failed to load MMOUI filelist.json: {str(e)}{C.RESET}\n")
+        return False
+
+    if not top_items:
+        print(f"{C.YELLOW}No 'Live' addon entries found in MMOUI filelist.json.{C.RESET}\n")
+        return False
+
+    rank_by_id = {}
+    for rank_idx, entry in enumerate(top_items, 1):
+        eid = str(entry.get("id") or entry.get("UID") or entry.get("addon_id") or "").strip()
+        if eid and eid not in rank_by_id:
+            rank_by_id[eid] = rank_idx
+
+    mode_labels = {"all": "Title/Author/ID", "dep": "Dependencies", "author": "Author", "api": "API Version"}
+    print(f"\n{C.CYAN}[LAST SEARCH] Searching {mode_labels[search_mode]} in latest {len(top_items)} updates for '{C.WHITE}{query_part}{C.CYAN}'...{C.RESET}")
+    hits, stage_used = search_addons(query_part, search_mode=search_mode, filelist=top_items, force=False)
+    if not hits:
+        print(f"{C.YELLOW}-> No matching addons found in latest {len(top_items)} updates for '{query_part}'.{C.RESET}\n")
+        return False
+
+    if len(hits) == 1:
+        only_item = next(iter(hits))
+        only_id = str(only_item.get("id") or only_item.get("UID") or only_item.get("addon_id") or "").strip()
+        only_rank = rank_by_id.get(only_id, 1)
+        print(f"{C.GREEN}-> Found 1 matching addon in latest {len(top_items)} updates (#{only_rank}). Checking directly...{C.RESET}")
+        _process_addon_entries_in_chunks(
+            [(only_rank, only_item)],
+            mode_label=f"last {mode_prefix}{query_part} [#{only_rank}]",
+            force_download=force_download,
+        )
+        return True
+
+    cur_api = get_current_api_version()
+    cur_api_hint = f" (Current Live API: {C.GREEN}{cur_api}{C.GREEN})" if cur_api else ""
+    stage_note = f" (matched at '+' fallback stage {stage_used})" if "+" in query_part else ""
+    print(f"{C.GREEN}-> Found {C.WHITE}{len(hits)}{C.GREEN} matching addon(s) in latest {len(top_items)} updates{stage_note}{cur_api_hint}:{C.RESET}")
+
+    for idx, item in enumerate(hits, 1):
+        addon_id = str(item.get("id") or item.get("UID") or item.get("addon_id") or "").strip()
+        rank_num = rank_by_id.get(addon_id, idx)
+        title_text = str(item.get("title") or item.get("UIName") or "Unknown").strip()
+        author_text = str(item.get("author") or item.get("UIAuthorName") or "?").strip()
+        version_text = str(item.get("version") or item.get("UIVersion") or "?").strip()
+        api_val = _format_colored_api_version(_extract_entry_api_display(item), current_api=cur_api)
+        clickable_id = (
+            make_clickable_url_link(f"{ESO_ADDON_DOWNLOADLINK_SEARCH_PREFIX}{addon_id}", color=C.CYAN, display_text=addon_id)
+            if addon_id
+            else f"{C.CYAN}?{C.RESET}"
+        )
+        formatted_title = (
+            f"{C.RED}{C.BOLD}✖ {title_text}{C.RESET}"
+            if is_discontinued_or_outdated(item)
+            else f"{C.BOLD}{title_text}{C.RESET}"
+        )
+        print(
+            f"  {C.WHITE}{chr(91)}{idx:>3}{chr(93)}{C.RESET} {C.CYAN}(#{rank_num}){C.RESET} {formatted_title} "
+            f"(ID: {clickable_id} | v{version_text} | by {author_text} | API: {api_val})"
+        )
+
+    while True:
+        sel_input = auto_select_spec if auto_select_spec is not None else read_cli_input_with_esc(
+            "\nSelect result number(s) to check (e.g. '1', '1-3', '2, 5', 'all', or Enter/ESC to cancel): "
+        ).strip()
+
+        if not sel_input or sel_input == "__ESC__" or sel_input.lower() in ("cancel", "exit", "0"):
+            print(f"{C.CYAN}-> Selection cancelled.{C.RESET}\n")
+            return False
+
+        if sel_input.lower() == "all":
+            sel_input = f"1-{len(hits)}"
+
+        selected_indices, err_msg = parse_last_selection_spec(sel_input, len(hits))
+        if err_msg:
+            print(f"{C.RED}-> Error: {err_msg}{C.RESET}")
+            if auto_select_spec is not None:
+                return False
+            continue
+        break
+
+    selected_entries = []
+    for idx_sel in selected_indices:
+        chosen_item = hits[idx_sel - 1]
+        chosen_id = str(chosen_item.get("id") or chosen_item.get("UID") or chosen_item.get("addon_id") or "").strip()
+        selected_entries.append((rank_by_id.get(chosen_id, idx_sel), chosen_item))
+
+    _process_addon_entries_in_chunks(
+        selected_entries,
+        mode_label=f"last {mode_prefix}{query_part} [{sel_input}]",
+        force_download=force_download,
+    )
+    return True
+
+
 def handle_search_command(raw_search_args, force_download=False, auto_select_spec=None):
     """Handles 'search <q1, q2>', 'search dep <d1, d2>', 'search author <a1, a2>', and 'search api <v1, !v2>' via filelist.json."""
     query_part = (raw_search_args or "").strip()
