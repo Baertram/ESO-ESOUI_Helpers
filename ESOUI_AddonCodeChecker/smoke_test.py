@@ -1425,6 +1425,61 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("Deprecated LibStub Usage", res)
             self.assertIn("redundant 'unitTag' check in callback", res)
 
+            vararg_combat_lua = (
+                "local SimpleDPS = {\n"
+                '    name = "SimpleDPS",\n'
+                "    Initialize = function(self)\n"
+                "        local registerFilteredEvent = function(id, callback, ...)\n"
+                "            EVENT_MANAGER:RegisterForEvent(id, EVENT_COMBAT_EVENT, callback)\n"
+                "            EVENT_MANAGER:AddFilterForEvent(id, EVENT_COMBAT_EVENT, ...)\n"
+                "        end\n"
+                "        local onDamageEvent = function(...) self:OnDamageEvent(...) end\n"
+                "        registerFilteredEvent('SimpleDPS_R', onDamageEvent, REGISTER_FILTER_TARGET_COMBAT_UNIT_TYPE, COMBAT_UNIT_TYPE_NONE, REGISTER_FILTER_COMBAT_RESULT, ACTION_RESULT_DAMAGE)\n"
+                "    end,\n"
+                "    OnDamageEvent = function(self, eventCode, result, isError, abilityName, abilityGraphic, actionSlotType, sourceName, sourceType, targetName, targetType, hitValue)\n"
+                "        if sourceType == COMBAT_UNIT_TYPE_PLAYER then end\n"
+                "    end,\n"
+                "}\n"
+            )
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_vararg = analyze_lua_file("SimpleDPS/SimpleDPS.lua", vararg_combat_lua, tmp_dir, ctx)
+
+            self.assertIn("AddFilterForEvent is used, but 'sourceType' is still checked in Lua callback (consider REGISTER_FILTER_SOURCE_COMBAT_UNIT_TYPE)", res_vararg)
+            self.assertNotIn("EVENT_COMBAT_EVENT (line 5)", res_vararg)
+
+            slash_main_lua = (
+                'local SimpleDPS = { name = "SimpleDPS" }\n'
+                "SimpleDPS.Initialize = function(self)\n"
+                '    SLASH_COMMANDS["/simpledps"] = function() SimpleDPS.ConfigUI:openMenu() end\n'
+                "end\n"
+                "SimpleDPS.OnAddOnLoaded = function(self, _, addonName)\n"
+                "    if addonName == self.name then\n"
+                "        EVENT_MANAGER:UnregisterForEvent(self.name, EVENT_ADD_ON_LOADED)\n"
+                "        self:Initialize()\n"
+                "    end\n"
+                "end\n"
+                "EVENT_MANAGER:RegisterForEvent(SimpleDPS.name, EVENT_ADD_ON_LOADED, function(e, a) SimpleDPS:OnAddOnLoaded(e, a) end)\n"
+            )
+            slash_cfg_lua = (
+                "SimpleDPS.ConfigUI = {\n"
+                "    initialized = false,\n"
+                "    openMenu = function(self)\n"
+                "        if not self.initialized then self:initialize() end\n"
+                "    end,\n"
+                "    initialize = function(self)\n"
+                '        CALLBACK_MANAGER:RegisterCallback("SimpleDPS_Format_Change", function() end)\n'
+                "        self.initialized = true\n"
+                "    end,\n"
+                "}\n"
+            )
+            with open(os.path.join(addon_dir, "SimpleDPS.lua"), "w", encoding="utf-8") as lf_s:
+                lf_s.write(slash_main_lua)
+            with open(os.path.join(addon_dir, "SimpleDPS_UI.lua"), "w", encoding="utf-8") as uf_s:
+                uf_s.write(slash_cfg_lua)
+            ctx_slash = collect_addon_context(tmp_dir)
+            self.assertEqual(ctx_slash.get("unreached_event_callbacks"), {})
 
     def test_27_inner_table_name_fields_do_not_shadow_addon_name_via_local_alias(self):
         from src import esoui_ram_index

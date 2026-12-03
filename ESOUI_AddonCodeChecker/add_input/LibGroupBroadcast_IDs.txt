@@ -389,6 +389,23 @@ Simply pick the next free id, update your code accordingly and edit this wiki pa
 | Shares Priority and Blocking presets between group members.
 | -
 | BSCASPresetShare
+|-
+| [https://www.esoui.com/downloads/info5133-IAVisionTracker.html IA Vision Tracker]
+| [https://www.esoui.com/downloads/author-87783.html Poppykap]
+| IAVisionTracker
+| no
+| Shares your Infinite Archive visions and chosen verse with your duo partner
+| -
+| IAVTShare
+|-
+| IA DPS/Status Effect Tracker
+| [https://www.esoui.com/downloads/author-87783.html Poppykap]
+| IADPSStatusTracker
+| no
+| Shares your Infinite Archive damage total and breakdown by skill to your duo partner
+| -
+| IADPSShare
+
 |}
 
 == Custom Events ==
@@ -841,6 +858,8 @@ In order to keep ids somewhat organized, it was suggested that for now everyone 
 | BSCs-AdvancedSynergy
 |-
 | colspan="4" | ''261-269 reserved for BSCs-AdvancedSynergy''
+|-
+| colspan="4" | ''270 - 275 reserved for Poppykap's addons''
 |-
 | 300
 | TheProfitHello

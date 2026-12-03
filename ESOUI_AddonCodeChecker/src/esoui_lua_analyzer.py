@@ -1252,7 +1252,7 @@ def collect_addon_context(extract_dir):
         _collect_unreached_event_callback_registrations(
             lua_texts_for_dyn_g,
             all_global_tables,
-            addon_ctx={"manifest_dirs": manifest_dirs},
+            addon_ctx={"manifest_dirs": manifest_dirs, "xml_content": "\n".join(xml_combined_parts)},
         )
         if extract_dir and os.path.exists(extract_dir)
         else {}
@@ -1606,7 +1606,7 @@ def _extract_all_lua_function_defs(clean_lua, owner_tables=None):
         end_ln = start_ln + body.count("\n")
         _store_def(full_fn, params, body, start_ln, end_ln)
 
-    for fm2 in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*function\s*\(', code_no_str):
+    for fm2 in re.finditer(r'\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*function\s*\(', code_no_str):
         lhs_name = fm2.group(1)
         fn_kw_pos = code_no_str.find("function", fm2.start())
         if fn_kw_pos == -1:
@@ -1673,10 +1673,44 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions, addon_ctx=None
     reg_rx = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_.:]*\s*:\s*)?RegisterForEvent\s*\(')
     flt_rx = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_.:]*\s*:\s*)?AddFilterForEvent\s*\(')
 
+    all_func_defs = _extract_all_lua_function_defs(clean_code)
     func_bodies = {
         k: (v.__getitem__(0), v.__getitem__(1))
-        for k, v in _extract_all_lua_function_defs(clean_code).items()
+        for k, v in all_func_defs.items()
     }
+    vararg_wrapper_defs = {}
+    clean_lines_for_offset = clean_code.splitlines()
+    for fn_k, (f_params, _f_body, s_ln, e_ln) in all_func_defs.items():
+        if f_params and f_params.__getitem__(-1) == "...":
+            s_char = sum(len(l) + 1 for l in clean_lines_for_offset[:max(0, s_ln - 1)])
+            e_char = sum(len(l) + 1 for l in clean_lines_for_offset[:min(len(clean_lines_for_offset), e_ln)])
+            short_fn = fn_k.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
+            vararg_wrapper_defs[short_fn] = (s_char, e_char, len(f_params) - 1)
+
+    def _resolve_callback_target(raw_cb_expr, search_from_pos):
+        c_expr = (raw_cb_expr or "").strip()
+        if c_expr.startswith("function"):
+            fn_off = clean_code.find("function", search_from_pos)
+            if fn_off != -1:
+                c_params, c_body = _extract_lua_function_body_from_offset(clean_code, fn_off)
+            else:
+                c_params, c_body = [], ""
+        else:
+            c_params, c_body = func_bodies.get(c_expr) or func_bodies.get(c_expr.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)) or ([], "")
+        if c_params and c_params.__getitem__(-1) == "..." and c_body:
+            del_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*([.:])\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\.\.\.\s*\)", c_body)
+            if del_m:
+                t_full = f"{del_m.group(1)}.{del_m.group(3)}"
+                t_short = del_m.group(3)
+                t_pair = func_bodies.get(t_full) or func_bodies.get(t_short)
+                if t_pair:
+                    tp, tb = t_pair
+                    if del_m.group(2) == ":" and (not tp or tp.__getitem__(0) != "self"):
+                        tp = ["self"] + list(tp)
+                    return tp, tb
+        return c_params, c_body
+
+    vararg_filters_by_event = defaultdict(list)
 
     filters_by_event = defaultdict(list)
     for m in flt_rx.finditer(clean_code):
@@ -1684,10 +1718,32 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions, addon_ctx=None
         if not args_raw:
             continue
         args = _split_top_level_lua_args(args_raw)
-        if len(args) < 4:
+        if len(args) < 3:
             continue
         handle_expr, ev_name = args.__getitem__(0).strip(), args.__getitem__(1).strip()
         if not ev_name.startswith("EVENT_"):
+            continue
+        if len(args) == 3 and args.__getitem__(2).strip() == "...":
+            for w_name, (ws_char, we_char, fixed_cnt) in vararg_wrapper_defs.items():
+                if ws_char <= m.start() <= we_char and fixed_cnt >= 2:
+                    for cm in re.finditer(r"\b" + re.escape(w_name) + r"\s*\(", clean_code):
+                        c_raw, _ = _extract_balanced_call_args(clean_code, cm.end() - 1)
+                        if not c_raw:
+                            continue
+                        c_args = _split_top_level_lua_args(c_raw)
+                        if len(c_args) < fixed_cnt + 2:
+                            continue
+                        c_pairs = []
+                        for idx_p in range(fixed_cnt, len(c_args) - 1, 2):
+                            ft = c_args.__getitem__(idx_p).strip()
+                            fv = c_args.__getitem__(idx_p + 1).strip()
+                            if ft.startswith("REGISTER_FILTER_"):
+                                c_pairs.append((ft, fv))
+                        if c_pairs:
+                            c_ln = clean_code.count("\n", 0, cm.start()) + 1
+                            vararg_filters_by_event[ev_name].append((c_ln, c_args.__getitem__(1).strip(), c_pairs))
+            continue
+        if len(args) < 4:
             continue
         pairs = []
         for idx_p in range(2, len(args) - 1, 2):
@@ -1741,6 +1797,35 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions, addon_ctx=None
             elif cb_key.split(".")[-1].split(":")[-1] in func_bodies:
                 cb_params, cb_body = func_bodies[cb_key.split(".")[-1].split(":")[-1]]
 
+        if not matching_handles and vararg_filters_by_event.get(ev_name):
+            for call_ln, call_cb_expr, call_pairs in vararg_filters_by_event[ev_name]:
+                call_orig = raw_lines.__getitem__(call_ln - 1).strip() if (call_ln - 1) < len(raw_lines) else orig_line
+                c_params, c_body = _resolve_callback_target(call_cb_expr, m.end())
+                if not c_params or not c_body:
+                    continue
+                c_shift = 1 if c_params.__getitem__(0) == "self" else 0
+                active_ft = {ft for ft, _ in call_pairs}
+                for ft, fv in call_pairs:
+                    p_idx = FILTER_TYPE_PARAM_INDEX.get((ev_name, ft))
+                    eff_idx = (p_idx + c_shift) if p_idx is not None else None
+                    if eff_idx is not None and eff_idx < len(c_params):
+                        p_var = c_params.__getitem__(eff_idx)
+                        if p_var and p_var != "_" and re.search(r"\bif\b[^;\n]*\b" + re.escape(p_var) + r"\b\s*(?:==|~=)", c_body):
+                            lua_suggestions.append(
+                                f"{rule_title}: {ev_name} (line {call_ln}) "
+                                f"({call_orig} -- redundant '{p_var}' check in callback despite {ft}={fv})"
+                            )
+                for cand_ft in sorted(allowed_filters - active_ft):
+                    p_idx = FILTER_TYPE_PARAM_INDEX.get((ev_name, cand_ft))
+                    eff_idx = (p_idx + c_shift) if p_idx is not None else None
+                    if eff_idx is not None and eff_idx < len(c_params):
+                        p_var = c_params.__getitem__(eff_idx)
+                        if p_var and p_var != "_" and re.search(r"\bif\b[^;\n]*\b" + re.escape(p_var) + r"\b\s*(?:==|~=)", c_body):
+                            lua_suggestions.append(
+                                f"{rule_title}: {ev_name} (line {call_ln}) "
+                                f"({call_orig} -- AddFilterForEvent is used, but '{p_var}' is still checked in Lua callback (consider {cand_ft}))"
+                            )
+            continue
         if not matching_handles:
             if allowed_filters and allowed_filters <= {"REGISTER_FILTER_UNIT_TAG", "REGISTER_FILTER_UNIT_TAG_PREFIX"}:
                 sig = ESOUI_EVENT_PARAM_TYPES.get(ev_name, [])
@@ -1784,6 +1869,16 @@ def _check_lua_event_filters(content, raw_lines, lua_suggestions, addon_ctx=None
                             f"({orig_line} -- redundant '{param_var}' check in callback despite {f_type}={f_val})"
                         )
 
+        for cand_ft in sorted(allowed_filters - applied_filter_types):
+            p_idx = FILTER_TYPE_PARAM_INDEX.get((ev_name, cand_ft))
+            eff_idx = (p_idx + self_shift) if p_idx is not None else None
+            if eff_idx is not None and eff_idx < len(cb_params):
+                p_var = cb_params.__getitem__(eff_idx)
+                if p_var and p_var != "_" and re.search(r"\bif\b[^;\n]*\b" + re.escape(p_var) + r"\b\s*(?:==|~=)", cb_body):
+                    lua_suggestions.append(
+                        f"{rule_title}: {ev_name} (line {line_no}) "
+                        f"({orig_line} -- AddFilterForEvent is used, but '{p_var}' is still checked in Lua callback (consider {cand_ft}))"
+                    )
         if (
             {"REGISTER_FILTER_UNIT_TAG", "REGISTER_FILTER_UNIT_TAG_PREFIX"} & allowed_filters
             and not ({"REGISTER_FILTER_UNIT_TAG", "REGISTER_FILTER_UNIT_TAG_PREFIX"} & applied_filter_types)
@@ -2278,6 +2373,7 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
     reg_cb_rx = re.compile(r"\bRegisterCallback\s*\(")
     call_rx = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.:]*)\s*\(")
     call_later_rx = re.compile(r"\bzo_callLater\s*\(")
+    slash_cmd_rx = re.compile(r"\bSLASH_COMMANDS\s*\[[^\]]+\]\s*=\s*(?:(function)\s*\(|([A-Za-z_][A-Za-z0-9_.:]*))")
     alias_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)(?!\s*[.:\[(])\b")
 
     from collections import deque as _deque
@@ -2366,6 +2462,19 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
                 short_to_nodes[fn_key].add(f"{rel_path}::{fn_key}")
 
     def _scan_body_for_registrations(body_txt, rel_path, self_owner, target_queue, base_start_ln=0):
+        for sm in slash_cmd_rx.finditer(body_txt):
+            if sm.group(1):
+                fn_off = body_txt.find("function", sm.start())
+                if fn_off != -1:
+                    _, sub_body = _extract_lua_function_body_from_offset(body_txt, fn_off)
+                    sub_s = (base_start_ln + body_txt.count("\n", 0, fn_off)) if base_start_ln > 0 else 0
+                    sub_e = (sub_s + sub_body.count("\n")) if sub_s > 0 else 0
+                    _append_inline_body(rel_path, self_owner, sub_body, sub_s, sub_e)
+            elif sm.group(2):
+                for nid in _resolve_callees(sm.group(2), rel_path, self_owner):
+                    if nid not in reachable_nodes:
+                        reachable_nodes.add(nid)
+                        target_queue.append(nid)
         for m in call_later_rx.finditer(body_txt):
             args_raw, _ = _extract_balanced_call_args(body_txt, m.end() - 1)
             if not args_raw:
@@ -2468,6 +2577,17 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
 
     if not all_registrations:
         return {}
+
+    xml_combined = str((addon_ctx or {}).get("xml_content") or "")
+    if xml_combined:
+        xml_handler_rx = re.compile(
+            r"<(On[A-Za-z0-9_]+|UpdateFunction|EasingFunction|Callback|Down|Up)\b[^>]*>(.*?)</\1>",
+            flags=re.DOTALL,
+        )
+        for xm in xml_handler_rx.finditer(xml_combined):
+            xml_lua_clean = strip_lua_comments_preserve_lines(xm.group(2) or "")
+            if xml_lua_clean.strip():
+                _append_inline_body("", "", xml_lua_clean, 0, 0)
 
     node_start_ln_map = {}
     for rel_path, extracted_defs in defs_by_file.items():
