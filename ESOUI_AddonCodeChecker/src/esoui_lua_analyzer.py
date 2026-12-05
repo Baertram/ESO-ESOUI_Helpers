@@ -1623,8 +1623,14 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             res_fn = aliases.get(clean_e, clean_e)
             candidates.add(res_fn)
 
+        expanded_cands = set(candidates)
+        for c_item in list(candidates):
+            canon_c = _canonicalize_symbol(c_item)
+            if canon_c:
+                expanded_cands.add(canon_c)
+
         matched = set()
-        for cand in candidates:
+        for cand in expanded_cands:
             if cand in func_nodes:
                 matched.add(cand)
             alt_dot = cand.replace(":", ".")
@@ -1635,6 +1641,10 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
                 matched.update(short_to_nodes[short_c])
         return matched
 
+    sub_table_alias_rx = re.compile(
+        r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b"
+    )
+    all_raw_aliases = []
     for rel_path, clean_lua in lua_texts_by_rel_path:
         rel_parts = [p.lower() for p in rel_path.replace("\\", "/").split("/")]
         if any(p in ("lib", "libs", "libraries") for p in rel_parts) and not _has_owning_manifest_dir(rel_path, addon_ctx):
@@ -1642,14 +1652,51 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
         aliases = {}
         for am in alias_rx.finditer(clean_lua):
             aliases[am.group(1)] = am.group(2)
+            all_raw_aliases.append((am.group(1), am.group(2)))
+        for sm_sub in sub_table_alias_rx.finditer(clean_lua):
+            lhs_full = f"{sm_sub.group(1)}.{sm_sub.group(2)}"
+            rhs_var = sm_sub.group(3)
+            if rhs_var not in LUA_KEYWORDS:
+                aliases[rhs_var] = lhs_full
+                all_raw_aliases.append((rhs_var, lhs_full))
         file_aliases[rel_path] = aliases
 
+    canonical_table_map = {}
+    for _ in range(5):
+        changed = False
+        for src_t, dst_t in all_raw_aliases:
+            parts_d = dst_t.split(".", 1)
+            root_d = canonical_table_map.get(parts_d.__getitem__(0), parts_d.__getitem__(0))
+            resolved_dst = f"{root_d}.{parts_d.__getitem__(1)}" if len(parts_d) > 1 else root_d
+            if resolved_dst != src_t and canonical_table_map.get(src_t) != resolved_dst:
+                canonical_table_map[src_t] = resolved_dst
+                changed = True
+        if not changed:
+            break
+
+    def _canonicalize_symbol(sym_expr):
+        s = (sym_expr or "").strip().replace(":", ".")
+        if not s:
+            return ""
+        parts = s.split(".")
+        head = parts.__getitem__(0)
+        if head in canonical_table_map:
+            head = canonical_table_map[head]
+        return f"{head}.{'.'.join(parts[1:])}" if len(parts) > 1 else head
+
+    for rel_path, clean_lua in lua_texts_by_rel_path:
+        rel_parts = [p.lower() for p in rel_path.replace("\\", "/").split("/")]
+        if any(p in ("lib", "libs", "libraries") for p in rel_parts) and not _has_owning_manifest_dir(rel_path, addon_ctx):
+            continue
         extracted_defs = _extract_all_lua_function_defs(clean_lua, all_global_tables)
         defs_by_file[rel_path] = extracted_defs
         for fn_key, (_, body, _, _) in extracted_defs.items():
-            owner_t = fn_key.replace(":", ".").rsplit(".", 1).__getitem__(0) if ("." in fn_key or ":" in fn_key) else ""
+            canon_fn = _canonicalize_symbol(fn_key)
+            owner_t = canon_fn.rsplit(".", 1).__getitem__(0) if "." in canon_fn else ""
             if "." in fn_key or ":" in fn_key:
                 _register_node(fn_key, body, owner_t, rel_path)
+                if canon_fn and canon_fn != fn_key:
+                    _register_node(canon_fn, body, owner_t, rel_path)
             else:
                 _register_node(f"{rel_path}::{fn_key}", body, "", rel_path)
                 short_to_nodes[fn_key].add(f"{rel_path}::{fn_key}")
@@ -1765,6 +1812,15 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             if len(args) < 2:
                 continue
             cb_name_arg = args.__getitem__(0).strip()
+            prefix_before_cb = clean_lua[:m.start()].rstrip()
+            recv_m = re.search(r"([A-Za-z_][A-Za-z0-9_.:[\]\"']*)\s*:\s*$", prefix_before_cb)
+            receiver_expr = recv_m.group(1).strip() if recv_m else ""
+            is_global_cb_mgr = (receiver_expr in ("", "CALLBACK_MANAGER"))
+            is_global_zos_scene = bool(
+                re.match(r"^(?:HUD_SCENE|HUD_UI_SCENE|WORLD_MAP_SCENE|GAME_MENU_SCENE|MAIN_MENU_KEYBOARD|SYSTEMS)\b", receiver_expr)
+            )
+            if not is_global_cb_mgr and not is_global_zos_scene and cb_name_arg in ('"StateChange"', "'StateChange'"):
+                continue
             ln = clean_lua.count("\n", 0, m.start()) + 1
             all_registrations.append((rel_path, ln, m.start(), close_pos, f"{cb_name_arg}, Callback"))
 
@@ -1800,6 +1856,9 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
         for fn_key, (_, _, s_ln, _) in extracted_defs.items():
             node_start_ln_map[fn_key] = s_ln
             node_start_ln_map[f"{rel_path}::{fn_key}"] = s_ln
+            canon_fn = _canonicalize_symbol(fn_key)
+            if canon_fn:
+                node_start_ln_map[canon_fn] = s_ln
 
     reachable_nodes.update(root_func_nodes)
     queue = _deque(root_func_nodes)
@@ -1843,7 +1902,12 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
 
     for rel_path, extracted_defs in defs_by_file.items():
         for fn_key, (_, body, s_ln, e_ln) in extracted_defs.items():
-            if fn_key in reachable_nodes or f"{rel_path}::{fn_key}" in reachable_nodes:
+            canon_fn = _canonicalize_symbol(fn_key)
+            if (
+                fn_key in reachable_nodes
+                or f"{rel_path}::{fn_key}" in reachable_nodes
+                or (canon_fn and canon_fn in reachable_nodes)
+            ):
                 reachable_spans_by_file[rel_path].append((s_ln, e_ln))
     unreached_by_file = defaultdict(list)
     for rel_path, ln, _, _, label_txt in all_registrations:

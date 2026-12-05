@@ -1179,6 +1179,29 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("EVENT_PLAYER_ACTIVATED", bp_part_ev)
             self.assertNotIn("LAM-PanelControlsCreated", bp_part_ev)
             self.assertNotIn("/minimapok", bp_part_ev)
+            sub_mod_lua = (
+                'local NWUI = MiniMap\n'
+                'local EQ = {}\n'
+                'NWUI.Equipment = EQ\n'
+                'function EQ.Init()\n'
+                '    EQ.fragment:RegisterCallback("StateChange", function(_, s) end)\n'
+                '    CALLBACK_MANAGER:RegisterCallback("NWUI_EQ_Ready", function() end)\n'
+                'end\n'
+            )
+            callgraph_main2 = callgraph_main.replace(
+                '    zo_callLater(MiniMap.RegisterEvents, 10)\n',
+                '    zo_callLater(MiniMap.RegisterEvents, 10)\n    MiniMap.Equipment.Init()\n',
+            )
+            with open(os.path.join(addon_dir, "HideFriendStatus.lua"), "w", encoding="utf-8") as lf2:
+                lf2.write(callgraph_main2)
+            with open(os.path.join(addon_dir, "Equipment.lua"), "w", encoding="utf-8") as eqf:
+                eqf.write(sub_mod_lua)
+            ctx_cg2 = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_eq = analyze_lua_file("HideFriendStatus/Equipment.lua", sub_mod_lua, tmp_dir, ctx_cg2)
+            self.assertNotIn("Callbacks/Events not registered from EVENT_ADD_ON_LOADED", res_eq)
 
             # Non-library addon without EVENT_ADD_ON_LOADED must report 'EVENT_ADD_ON_LOADED missing'
             no_loaded_lua = "local x = 1\n"
