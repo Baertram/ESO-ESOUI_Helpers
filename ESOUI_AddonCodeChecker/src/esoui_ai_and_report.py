@@ -1210,6 +1210,14 @@ def _parse_findings_into_report_data(rel_path, category, raw_result, report_data
                 report_data["critical"][category][rule_hdr].append((rel_norm, line_no, code_snip))
                 continue
 
+            if item_text.startswith("Overriding global ESO function"):
+                ln_m = re.search(r'\(line\s+(\d+)\)', item_text)
+                ln_val = int(ln_m.group(1)) if ln_m else 0
+                c_m = re.search(r'\((--\s*.*)\)\s*\.?$', item_text)
+                code_snip = re.sub(r'^--\s*', '', c_m.group(1).strip()) if c_m else ""
+                report_data.setdefault("overriding_eso_funcs", []).append((rel_norm, ln_val, code_snip))
+                continue
+
             if item_text.startswith("Other addon data changed - NEVER do that w/o asking the author first!"):
                 ln_m = re.search(r'\(line\s+(\d+)\)', item_text)
                 ln_no = ln_m.group(1) if ln_m else ""
@@ -1502,6 +1510,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
     unverified_entries = report_data.get("unverified_globals") or []
     pollution_entries = report_data.get("global_var_pollution") or []
     func_pollution_entries = report_data.get("global_func_pollution") or []
+    eso_override_entries = report_data.get("overriding_eso_funcs") or []
     non_unique_global_entries = report_data.get("non_unique_globals") or []
     sv_issues_map = report_data.get("saved_variables_issues") or {}
     lgb_entries = report_data.get("lgb_conflicts") or []
@@ -1511,6 +1520,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
         or bool(zip_mf_folder_errors)
         or bool(pollution_entries)
         or bool(func_pollution_entries)
+        or bool(eso_override_entries)
         or bool(non_unique_global_entries)
         or bool(sv_issues_map)
         or bool(lgb_entries)
@@ -1546,11 +1556,12 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
             rules_map = report_data["critical"].get(cat_key) or {}
             has_cat_pollution = (cat_key == "lua" and bool(pollution_entries))
             has_cat_func_pollution = (cat_key == "lua" and bool(func_pollution_entries))
+            has_cat_eso_override = (cat_key == "lua" and bool(eso_override_entries))
             has_cat_non_unique_g = (cat_key == "lua" and bool(non_unique_global_entries))
             has_cat_sv = (cat_key == "lua" and bool(sv_issues_map))
             has_cat_lgb = (cat_key == "manifest" and bool(lgb_entries))
             has_cat_zip_mf = (cat_key == "manifest" and bool(zip_mf_folder_errors))
-            if not rules_map and not has_cat_pollution and not has_cat_func_pollution and not has_cat_non_unique_g and not has_cat_sv and not has_cat_lgb and not has_cat_zip_mf:
+            if not rules_map and not has_cat_pollution and not has_cat_func_pollution and not has_cat_eso_override and not has_cat_non_unique_g and not has_cat_sv and not has_cat_lgb and not has_cat_zip_mf:
                 continue
             out.append("")
             out.append(f'{lb}b{rb}{lb}FONT="Book Antiqua"{rb}{cat_label}{lb}/FONT{rb}{lb}/b{rb}')
@@ -1620,6 +1631,21 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
                         spoiler_blocks.append("\n".join(f_lines))
                     spoiler_body = "\n\n".join(spoiler_blocks)
                     out.append(f'{lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}')
+
+            if has_cat_eso_override:
+                out.append(f"{lb}u{rb}Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead{lb}/u{rb}")
+                by_file_ov = defaultdict(list)
+                for f_path, ln_no, code_txt in eso_override_entries:
+                    by_file_ov[_strip_addon_root_prefix(f_path)].append((int(ln_no), code_txt))
+                spoiler_blocks = []
+                for f_path in sorted(by_file_ov.keys(), key=lambda x: x.lower()):
+                    f_lines = [f"{lb}u{rb}{lb}b{rb}{f_path}{lb}/b{rb}{lb}/u{rb}"]
+                    for ln_no, code_txt in sorted(by_file_ov[f_path], key=lambda item: item):
+                        prefix = f"  {ln_no}: " if ln_no else "  "
+                        f_lines.append(f"{prefix}{code_txt}".rstrip())
+                    spoiler_blocks.append("\n".join(f_lines))
+                spoiler_body = "\n\n".join(spoiler_blocks)
+                out.append(f'{lb}spoiler{rb}{lb}SIZE="2"{rb}{spoiler_body}{lb}/SIZE{rb}{lb}/spoiler{rb}')
 
             if has_cat_func_pollution:
                 out.append(f"{lb}u{rb}Global Function Pollution (leaked into _G): Keep local or attach to your single addon table{lb}/u{rb}")
@@ -2400,6 +2426,7 @@ def _count_report_findings(report_data):
         + sum(len(entries) for entries in xml_crit_map.values())
         + len(report_data.get("global_var_pollution") or ())
         + len(report_data.get("global_func_pollution") or ())
+        + len(report_data.get("overriding_eso_funcs") or ())
         + len(report_data.get("non_unique_globals") or ())
         + sum(
             len(hits)
@@ -2642,6 +2669,8 @@ def process_addon(
     for f_path, _, _, _ in report_data.get("global_var_pollution") or []:
         all_flagged.add(f_path)
     for f_path, _, _ in report_data.get("global_func_pollution") or []:
+        all_flagged.add(f_path)
+    for f_path, _, _ in report_data.get("overriding_eso_funcs") or []:
         all_flagged.add(f_path)
     for f_path, _, _ in report_data.get("non_unique_globals") or []:
         all_flagged.add(f_path)

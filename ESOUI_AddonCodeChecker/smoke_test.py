@@ -1757,7 +1757,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
 
             self.assertNotIn("Global Variable Pollution", res_init)
             self.assertIn(
-                "Overriding global ESO function 'ZO_QuestJournalNavigationEntry_OnMouseUp' (line 2): Use ZO_PreHook / ZO_PostHook / SecurePostHook instead",
+                "Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line 2)",
                 res_main,
             )
             self.assertNotIn("Global Function Pollution", res_main)
@@ -2190,7 +2190,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("SV overwrites accross servers", res_f_read)
             self.assertNotIn("SV of other addon changed", res_f_read)
             self.assertNotIn("Other addon data changed", res_f_read)
-            self.assertIn("Overriding global ESO function 'panAndZoom.ComputeMaxZoom' (line 12): Use ZO_PreHook / ZO_PostHook / SecurePostHook instead", res_f_read)
+            self.assertIn("Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line 12)", res_f_read)
             self.assertNotIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 4)", res_f_write)
             self.assertIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 9)", res_f_write)
             self.assertIn("Other addon data changed - NEVER do that w/o asking the author first! (line 11)", res_f_write)

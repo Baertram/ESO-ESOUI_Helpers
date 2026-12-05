@@ -3206,26 +3206,45 @@ def _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, l
     lines = code_no_str.splitlines()
     file_locals = _collect_lua_local_identifiers(code_no_str)
 
+    own_custom_dialogs = set()
+    for dm_reg in re.finditer(r"""\bZO_Dialogs_RegisterCustomDialog\s*\(\s*["']([^"']+)["']""", clean_code):
+        own_custom_dialogs.add(dm_reg.group(1))
+    for dm_def in re.finditer(r"""\bESO_Dialogs\s*(?:\[\s*["']([^"']+)["']\s*\]|\.\s*([A-Za-z_][A-Za-z0-9_]*))\s*=(?!=)""", clean_code):
+        d_key = dm_def.group(1) or dm_def.group(2)
+        if d_key:
+            own_custom_dialogs.add(d_key)
+
     zos_obj_locals = set()
     zos_init_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)")
     for zm in zos_init_rx.finditer(code_no_str):
         lhs_z, rhs_z = zm.group(1), zm.group(2)
         root_z = next(iter(rhs_z.split(".", 1)))
-        if root_z in ESOUI_RAM_DICTIONARY or root_z in ESOUI_UNDOCUMENTED_SET or root_z.startswith("ZO_"):
+        if root_z == "ESO_Dialogs":
+            orig_z_ln = raw_lines.__getitem__(code_no_str.count("\n", 0, zm.start())) if raw_lines else ""
+            dlg_m = re.search(r"""\bESO_Dialogs\s*(?:\[\s*["']([^"']+)["']\s*\]|\.\s*([A-Za-z_][A-Za-z0-9_]*))""", orig_z_ln)
+            dlg_name = (dlg_m.group(1) or dlg_m.group(2)) if dlg_m else None
+            if dlg_name and dlg_name in own_custom_dialogs:
+                continue
+            zos_obj_locals.add(lhs_z)
+        elif root_z in ESOUI_RAM_DICTIONARY or root_z in ESOUI_UNDOCUMENTED_SET or root_z.startswith("ZO_"):
             zos_obj_locals.add(lhs_z)
 
-    if zos_obj_locals:
-        zos_alt = "|".join(re.escape(z) for z in sorted(zos_obj_locals, key=len, reverse=True))
-        zos_fn_rx = re.compile(rf"\bfunction\s+({zos_alt})\s*[.:]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-        zos_assign_fn_rx = re.compile(rf"(?<![A-Za-z0-9_.])({zos_alt})\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*function\s*\(")
-        for idx, line in enumerate(lines, 1):
-            m_zf = zos_fn_rx.search(line) or zos_assign_fn_rx.search(line)
-            if m_zf:
-                orig = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
-                lua_issues.append(
-                    f"Overriding global ESO function '{m_zf.group(1)}.{m_zf.group(2)}' (line {idx}): "
-                    f"Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (-- {orig})"
-                )
+    zos_direct_roots = {"ESO_Dialogs"} | zos_obj_locals
+    zos_alt = "|".join(re.escape(z) for z in sorted(zos_direct_roots, key=len, reverse=True))
+    zos_fn_rx = re.compile(rf"\bfunction\s+({zos_alt})(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*[.:]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+    zos_assign_fn_rx = re.compile(rf"(?<![A-Za-z0-9_.])({zos_alt})(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*function\s*\(")
+    for idx, line in enumerate(lines, 1):
+        m_zf = zos_fn_rx.search(line) or zos_assign_fn_rx.search(line)
+        if m_zf:
+            orig = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
+            if m_zf.group(1) == "ESO_Dialogs":
+                dlg_m = re.search(r"""\bESO_Dialogs\s*(?:\[\s*["']([^"']+)["']\s*\]|\.\s*([A-Za-z_][A-Za-z0-9_]*))""", orig)
+                dlg_name = (dlg_m.group(1) or dlg_m.group(2)) if dlg_m else None
+                if dlg_name and dlg_name in own_custom_dialogs:
+                    continue
+            lua_issues.append(
+                f"Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line {idx}): (-- {orig})"
+            )
 
     external_globals = {
         g for g in dep_globals_map.keys()
@@ -3592,8 +3611,7 @@ def _check_lua_global_tables_and_locals(comment_free_lua, raw_lines, clean_lines
             orig = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
             if g_func in ESOUI_RAM_DICTIONARY or g_func in ESOUI_UNDOCUMENTED_SET or g_func.startswith("ZO_"):
                 lua_issues.append(
-                    f"Overriding global ESO function '{g_func}' (line {idx}): "
-                    f"Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (-- {orig})"
+                    f"Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line {idx}): (-- {orig})"
                 )
             else:
                 lua_issues.append(
