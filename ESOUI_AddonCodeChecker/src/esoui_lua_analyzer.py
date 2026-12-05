@@ -1252,7 +1252,11 @@ def collect_addon_context(extract_dir):
         _collect_unreached_event_callback_registrations(
             lua_texts_for_dyn_g,
             all_global_tables,
-            addon_ctx={"manifest_dirs": manifest_dirs, "xml_content": "\n".join(xml_combined_parts)},
+            addon_ctx={
+                "manifest_dirs": manifest_dirs,
+                "xml_content": "\n".join(xml_combined_parts),
+                "is_library": is_library,
+            },
         )
         if extract_dir and os.path.exists(extract_dir)
         else {}
@@ -2611,6 +2615,17 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             if xml_lua_clean.strip():
                 _append_inline_body("", "", xml_lua_clean, 0, 0)
 
+    if (addon_ctx or {}).get("is_library"):
+        lib_tables = set(all_global_tables or ())
+        for _rp, clean_lua in lua_texts_by_rel_path:
+            for lm in re.finditer(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{\}", clean_lua):
+                lib_tables.add(lm.group(1))
+        for fn_key in list(func_nodes.keys()):
+            if "." in fn_key or ":" in fn_key:
+                owner_part = re.split(r"[.:]", fn_key, maxsplit=1).__getitem__(0)
+                if owner_part in lib_tables:
+                    root_func_nodes.add(fn_key)
+
     node_start_ln_map = {}
     for rel_path, extracted_defs in defs_by_file.items():
         for fn_key, (_, _, s_ln, _) in extracted_defs.items():
@@ -3104,6 +3119,10 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
                         foreign_sv_scoped_locals[resolved_sv].append((assigned_lhs, s_ln, e_ln))
                     else:
                         foreign_sv_refs[resolved_sv].add(assigned_lhs)
+            elif not manifest_svs:
+                lua_issues.append(
+                    f"SavedVariables::SV name not mentioned in manifest ## SavedVariables (line {ln}): (-- {orig})"
+                )
             else:
                 lua_issues.append(
                     f"SavedVariables::SV name does not match manifest (line {ln}): (-- {orig})"
@@ -3166,6 +3185,17 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
                     f"SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line {m_ln}): (-- {m_orig} [from {f_sv} @ line {new_ln}])"
                 )
 
+    for ln, method_name, args, orig, _lhs, _is_loc in sv_calls:
+        first_arg = next(iter(args)).strip() if args else ""
+        resolved_sv = _resolve_lua_string_expr(first_arg, str_consts) if first_arg else None
+        if resolved_sv is None:
+            continue
+        in_any_func = any(s_ln <= ln <= e_ln for s_ln, e_ln in func_spans)
+        if not in_any_func:
+            lua_issues.append(
+                f"SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line {ln}): (-- {orig})"
+            )
+
     if not manifest_svs:
         return
 
@@ -3214,12 +3244,22 @@ def _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, l
         if d_key:
             own_custom_dialogs.add(d_key)
 
+    factory_call_rx = re.compile(
+        r"^(?:ZO_DeepTableCopy|ZO_ShallowTableCopy|ZO_ObjectPool\s*:\s*New|WINDOW_MANAGER\s*:\s*Create[A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_.]*\s*:\s*(?:Create[A-Za-z0-9_]*|GetChild|GetNamedChild|Subclass|New))\s*\("
+    )
     zos_obj_locals = set()
-    zos_init_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)")
+    zos_dialog_locals = set()
+    zos_init_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\r\n;]+)")
     for zm in zos_init_rx.finditer(code_no_str):
-        lhs_z, rhs_z = zm.group(1), zm.group(2)
-        if rhs_z in ("ZO_DeepTableCopy", "ZO_ShallowTableCopy"):
+        lhs_z, rhs_full = zm.group(1), zm.group(2).strip()
+        if factory_call_rx.search(rhs_full):
             continue
+        if re.search(r":\s*(?:Create[A-Za-z0-9_]*|GetChild|GetNamedChild|Subclass|New)\s*\(", rhs_full):
+            continue
+        rhs_head_m = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)", rhs_full)
+        if not rhs_head_m:
+            continue
+        rhs_z = rhs_head_m.group(1)
         root_z = next(iter(rhs_z.split(".", 1)))
         if root_z == "ESO_Dialogs":
             orig_z_ln = raw_lines.__getitem__(code_no_str.count("\n", 0, zm.start())) if raw_lines else ""
@@ -3227,22 +3267,26 @@ def _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, l
             dlg_name = (dlg_m.group(1) or dlg_m.group(2)) if dlg_m else None
             if dlg_name and dlg_name in own_custom_dialogs:
                 continue
-            zos_obj_locals.add(lhs_z)
+            zos_dialog_locals.add(lhs_z)
         elif root_z in ESOUI_RAM_DICTIONARY or root_z in ESOUI_UNDOCUMENTED_SET or root_z.startswith("ZO_"):
             zos_obj_locals.add(lhs_z)
 
-    zos_direct_roots = {"ESO_Dialogs"} | zos_obj_locals
+    zos_direct_roots = {"ESO_Dialogs"} | zos_obj_locals | zos_dialog_locals
     zos_alt = "|".join(re.escape(z) for z in sorted(zos_direct_roots, key=len, reverse=True))
     zos_fn_rx = re.compile(rf"\bfunction\s+({zos_alt})(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*[.:]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
     zos_assign_fn_rx = re.compile(rf"(?<![A-Za-z0-9_.])({zos_alt})(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*function\s*\(")
     for idx, line in enumerate(lines, 1):
         m_zf = zos_fn_rx.search(line) or zos_assign_fn_rx.search(line)
         if m_zf:
+            root_hit, method_hit = m_zf.group(1), m_zf.group(2)
             orig = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
-            if m_zf.group(1) == "ESO_Dialogs":
+            if root_hit == "ESO_Dialogs":
                 dlg_m = re.search(r"""\bESO_Dialogs\s*(?:\[\s*["']([^"']+)["']\s*\]|\.\s*([A-Za-z_][A-Za-z0-9_]*))""", orig)
                 dlg_name = (dlg_m.group(1) or dlg_m.group(2)) if dlg_m else None
                 if dlg_name and dlg_name in own_custom_dialogs:
+                    continue
+            elif root_hit not in zos_dialog_locals:
+                if method_hit not in ESOUI_RAM_DICTIONARY and method_hit not in ESOUI_UNDOCUMENTED_SET:
                     continue
             lua_issues.append(
                 f"Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line {idx}): (-- {orig})"

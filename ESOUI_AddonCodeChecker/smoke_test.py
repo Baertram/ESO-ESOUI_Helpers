@@ -2101,7 +2101,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
             )
             sub_lua = (
                 "local S = {}\n"
-                'S.sv = ZO_SavedVars:NewAccountWide("SubLib_SV", 1, GetWorldName(), {})\n'
+                'function S.Init() S.sv = ZO_SavedVars:NewAccountWide("SubLib_SV", 1, GetWorldName(), {}) end\n'
             )
             with open(os.path.join(addon_dir, "Core.lua"), "w", encoding="utf-8") as f1:
                 f1.write(core_lua)
@@ -2129,13 +2129,17 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 'HWH.badChar = ZO_SavedVars:NewCharacterNameSettings("WrongManifest_SV", 1, nil, HWH.DEFAULTS)\n'
             )
             ctx_wrong_sv = {"has_bindings_xml": False, "xml_content": "", "saved_variables": {"HotheadsWeaveHelper_SV"}, "all_global_tables": {"HotheadsWeaveHelper"}}
+            ctx_no_sv = {"has_bindings_xml": False, "xml_content": "", "saved_variables": set(), "all_global_tables": {"HotheadsWeaveHelper"}}
             with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
                 "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
             ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
                 res_wrong_sv = analyze_lua_file("HotheadsWeaveHelper/WrongSV.lua", wrong_sv_lua, tmp_dir, ctx_wrong_sv)
+                res_no_sv = analyze_lua_file("HotheadsWeaveHelper/NoSV.lua", wrong_sv_lua, tmp_dir, ctx_no_sv)
+                self.assertIn("SavedVariables::SV name not mentioned in manifest ## SavedVariables (line 2)", res_no_sv)
             self.assertIn("SavedVariables::SV name does not match manifest (line 2)", res_wrong_sv)
             self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_core)
-            self.assertNotIn("(line 3)", res_core)
+            self.assertNotIn("SV overwrites accross servers (maybe intended?) (line 3)", res_core)
+            self.assertIn("SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line 3)", res_core)
             self.assertNotIn("aName", res_core)
             self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_manual)
             self.assertIn("Global Variable Pollution (missing 'local' for 'm3') (line 4)", res_vectors)
@@ -2155,6 +2159,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 "end\n"
                 'local travel = ZO_DeepTableCopy(ESO_Dialogs["FAST_TRAVEL_CONFIRM"])\n'
                 "travel.finishedCallback = function(dialog) end\n"
+                'local row = WINDOW_MANAGER:CreateControl("MyRow", GuiRoot, CT_CONTROL)\n'
+                "function row.Refresh() end\n"
                 "local panAndZoom = ZO_WorldMap_GetPanAndZoom()\n"
                 "function panAndZoom:ComputeMaxZoom() return 1 end\n"
             )
@@ -2180,7 +2186,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
             ), patch.dict(
                 esoui_ram_index.ESOUI_RAM_DICTIONARY,
-                {"ZO_WorldMap_GetPanAndZoom": "stub"},
+                {"ZO_WorldMap_GetPanAndZoom": "stub", "ComputeMaxZoom": "stub", "WINDOW_MANAGER": "stub"},
                 clear=False,
             ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value=dep_ext):
                 ctx_f_read = collect_addon_context(tmp_dir)
@@ -2193,7 +2199,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("SV of other addon changed", res_f_read)
             self.assertNotIn("Other addon data changed", res_f_read)
             self.assertNotIn("(line 12)", res_f_read)
-            self.assertIn("Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line 14)", res_f_read)
+            self.assertNotIn("(line 14)", res_f_read)
+            self.assertIn("Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line 16)", res_f_read)
             self.assertNotIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 4)", res_f_write)
             self.assertIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 9)", res_f_write)
             self.assertIn("Other addon data changed - NEVER do that w/o asking the author first! (line 11)", res_f_write)

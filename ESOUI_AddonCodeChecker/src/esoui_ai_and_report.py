@@ -1609,7 +1609,9 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
                 out.append(f"{lb}u{rb}{lb}b{rb}SavedVariables{lb}/b{rb}{lb}/u{rb}")
                 sv_sub_order = [
                     "SV of other addon changed - NEVER do that w/o asking the author first!",
+                    "SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil)",
                     "Old character names used instead rename-safe character Ids",
+                    "SV name not mentioned in manifest ## SavedVariables",
                     "SV name does not match manifest",
                     "SV overwrites accross servers (maybe intended?)",
                 ]
