@@ -1000,24 +1000,10 @@ def collect_dependency_globals(active_extract_dir, extract_lua_globals_fn, curre
 
                             if target_file.lower().endswith('.lua'):
                                 scanned_lua_count += 1
-                                dep_globals.update(extract_lua_globals_fn(file_text, rel_display))
+                                for g_k, g_loc in extract_lua_globals_fn(file_text, rel_display).items():
+                                    dep_globals.setdefault(g_k, g_loc)
                                 for v_ctrl, line_no in extract_virtual_controls_from_lua(file_text):
-                                    if v_ctrl not in dep_globals:
-                                        dep_globals[v_ctrl] = f"{rel_display}:{line_no}"
-                                no_comments = re.sub(r'--\[\[.*?\]\]', lambda m: '\n' * m.group(0).count('\n'), file_text, flags=re.DOTALL)
-                                no_comments = re.sub(r'--.*$', '', no_comments, flags=re.MULTILINE)
-                                has_dyn_g = bool(re.search(r'\b_G\s*\[[^\]]+\]\s*=', no_comments))
-                                for sm in re.finditer(r'["\']([A-Za-z_][A-Za-z0-9_]*)["\']', no_comments):
-                                    s_ident = sm.group(1)
-                                    if s_ident not in dep_globals and (has_dyn_g or re.match(r'^[A-Z][A-Z0-9_]{2,}$', s_ident)):
-                                        line_no = no_comments.count('\n', 0, sm.start(1)) + 1
-                                        dep_globals[s_ident] = f"{rel_display}:{line_no}"
-                                if has_dyn_g:
-                                    for km in re.finditer(r'(?<![A-Za-z0-9_.:])\b([A-Z][A-Z0-9_]{2,})\b\s*=(?!=)', no_comments):
-                                        k_ident = km.group(1)
-                                        if k_ident not in dep_globals:
-                                            line_no = no_comments.count('\n', 0, km.start(1)) + 1
-                                            dep_globals[k_ident] = f"{rel_display}:{line_no}"
+                                    dep_globals.setdefault(v_ctrl, f"{rel_display}:{line_no}")
                             elif target_file.lower().endswith('.xml'):
                                 scanned_xml_count += 1
                                 for g_name, line_no in extract_resolved_xml_control_names(file_text):

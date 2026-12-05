@@ -31,33 +31,12 @@ def parse_selection_spec(spec: str, max_index: int) -> List[int]:
     """
     if not spec or not spec.strip():
         return []
-    result: List[int] = []
-    seen = set()
-    for part in spec.split(","):
-        token = part.strip()
-        if not token:
-            continue
-        if "-" in token:
-            bounds = token.split("-", 1)
-            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
-                raise ValueError(f"Ungültiger Bereich: '{token}'")
-            start, end = int(bounds[0].strip()), int(bounds[1].strip())
-            if start < 1 or end < start:
-                raise ValueError(f"Ungültige Bereichsgrenzen: '{token}'")
-            for idx in range(start, min(end, max_index) + 1):
-                if idx not in seen:
-                    seen.add(idx)
-                    result.append(idx)
-        else:
-            if not token.isdigit():
-                raise ValueError(f"Ungültiger Index: '{token}'")
-            idx = int(token)
-            if idx < 1:
-                raise ValueError(f"Index muss >= 1 sein: '{token}'")
-            if idx <= max_index and idx not in seen:
-                seen.add(idx)
-                result.append(idx)
-    return result
+    from src.esoui_download_io import parse_last_selection_spec
+
+    selected, err = parse_last_selection_spec(spec, max_index)
+    if err:
+        raise ValueError(err)
+    return selected or []
 
 
 def _fetch_remote_filelist(url: str = FILELIST_URL, timeout: float = 20.0) -> List[Dict[str, Any]]:

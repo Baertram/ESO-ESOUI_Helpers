@@ -341,6 +341,42 @@ def get_wiki_lgb_fetch_error():
     return _WIKI_LGB_FETCH_ERROR
 
 
+def _parse_lgb_id_range_and_addon(col0, cells_list, fallback_line=""):
+    """Extracts (id_range_list, addon_info) from a LibGroupBroadcast_IDs table row."""
+    id_range = []
+    addon_info = ""
+    range_col0_m = re.match(r"^(\d+)\s*-\s*(\d+)$", col0)
+    inline_range_m = re.match(r"^(\d+)\s*-\s*(\d+)\s+(.+)$", fallback_line or col0)
+    inline_single_m = re.match(r"^(\d+)\s+(.+)$", fallback_line or col0)
+
+    def _pick_cell():
+        c3 = cells_list.__getitem__(3) if len(cells_list) >= 4 else ""
+        c1 = cells_list.__getitem__(1) if len(cells_list) >= 2 else ""
+        if c3 and c3 != "-" and c3.lower() != "work in progress":
+            return c3
+        if c1 and c1 != "-":
+            return c1
+        return ""
+
+    if col0.isdigit():
+        id_range = [int(col0)]
+        addon_info = _pick_cell()
+    elif range_col0_m:
+        lo, hi = int(range_col0_m.group(1)), int(range_col0_m.group(2))
+        if 0 <= lo <= hi <= 2048:
+            id_range = list(range(lo, hi + 1))
+        addon_info = _pick_cell()
+    elif inline_range_m:
+        lo, hi = int(inline_range_m.group(1)), int(inline_range_m.group(2))
+        if 0 <= lo <= hi <= 2048:
+            id_range = list(range(lo, hi + 1))
+        addon_info = inline_range_m.group(3).strip()
+    elif inline_single_m:
+        id_range = [int(inline_single_m.group(1))]
+        addon_info = inline_single_m.group(2).strip()
+    return id_range, addon_info
+
+
 def _parse_wiki_lgb_ids_html(html_text):
     """Parst Protocols- und Events-Tabellen (id -> addon/reservation, inkl. ID-Ranges) von LibGroupBroadcast_IDs."""
     protocols = {}
@@ -358,37 +394,7 @@ def _parse_wiki_lgb_ids_html(html_text):
         if not cells:
             continue
         cleaned_cells = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", c)).strip() for c in cells]
-        col0 = cleaned_cells.__getitem__(0)
-        id_range = []
-        addon_info = ""
-
-        range_col0_m = re.match(r"^(\d+)\s*-\s*(\d+)$", col0)
-        inline_range_m = re.match(r"^(\d+)\s*-\s*(\d+)\s+(.+)$", col0)
-        inline_single_m = re.match(r"^(\d+)\s+(.+)$", col0)
-
-        if col0.isdigit():
-            id_range = [int(col0)]
-            if len(cleaned_cells) >= 4 and cleaned_cells.__getitem__(3):
-                addon_info = cleaned_cells.__getitem__(3)
-            elif len(cleaned_cells) >= 2 and cleaned_cells.__getitem__(1):
-                addon_info = cleaned_cells.__getitem__(1)
-        elif range_col0_m:
-            lo, hi = int(range_col0_m.group(1)), int(range_col0_m.group(2))
-            if 0 <= lo <= hi <= 2048:
-                id_range = list(range(lo, hi + 1))
-            if len(cleaned_cells) >= 4 and cleaned_cells.__getitem__(3):
-                addon_info = cleaned_cells.__getitem__(3)
-            elif len(cleaned_cells) >= 2 and cleaned_cells.__getitem__(1):
-                addon_info = cleaned_cells.__getitem__(1)
-        elif inline_range_m:
-            lo, hi = int(inline_range_m.group(1)), int(inline_range_m.group(2))
-            if 0 <= lo <= hi <= 2048:
-                id_range = list(range(lo, hi + 1))
-            addon_info = inline_range_m.group(3).strip()
-        elif inline_single_m:
-            id_range = [int(inline_single_m.group(1))]
-            addon_info = inline_single_m.group(2).strip()
-
+        id_range, addon_info = _parse_lgb_id_range_and_addon(cleaned_cells.__getitem__(0), cleaned_cells)
         if not id_range or not addon_info:
             continue
 
@@ -396,12 +402,12 @@ def _parse_wiki_lgb_ids_html(html_text):
         for nid in id_range:
             if current_kind in ("protocols", "events"):
                 target_map[nid] = addon_info
+            elif nid not in protocols:
+                protocols[nid] = addon_info
             else:
-                if nid not in protocols:
-                    protocols[nid] = addon_info
-                else:
-                    events[nid] = addon_info
+                events[nid] = addon_info
     return {"protocols": protocols, "events": events}
+
 def _parse_wiki_lgb_ids_wikitext(wikitext):
     """Parst MediaWiki-Wikitext von LibGroupBroadcast_IDs zeilenweise (CRLF-sicher, inkl. colspan & ID-Ranges)."""
     protocols = {}
@@ -409,46 +415,12 @@ def _parse_wiki_lgb_ids_wikitext(wikitext):
     current_kind = None
     cells = []
 
-    def _pick_addon_from_cells(cell_list):
-        c3 = next(iter(cell_list[3:4]), "")
-        c1 = next(iter(cell_list[1:2]), "")
-        if c3 and c3 != "-" and c3.lower() != "work in progress":
-            return c3
-        if c1 and c1 != "-":
-            return c1
-        return ""
-
     def _flush_row(row_cells, kind):
         if not row_cells or kind not in ("protocols", "events"):
             return
-        col0 = next(iter(row_cells), "")
-        id_range = []
-        addon_info = ""
-
-        range_col0_m = re.match(r"^(\d+)\s*-\s*(\d+)$", col0)
-        inline_range_m = re.match(r"^(\d+)\s*-\s*(\d+)\s+(.+)$", col0)
-        inline_single_m = re.match(r"^(\d+)\s+(.+)$", col0)
-
-        if col0.isdigit():
-            id_range = [int(col0)]
-            addon_info = _pick_addon_from_cells(row_cells)
-        elif range_col0_m:
-            lo, hi = int(range_col0_m.group(1)), int(range_col0_m.group(2))
-            if 0 <= lo <= hi <= 2048:
-                id_range = list(range(lo, hi + 1))
-            addon_info = _pick_addon_from_cells(row_cells)
-        elif inline_range_m:
-            lo, hi = int(inline_range_m.group(1)), int(inline_range_m.group(2))
-            if 0 <= lo <= hi <= 2048:
-                id_range = list(range(lo, hi + 1))
-            addon_info = inline_range_m.group(3).strip()
-        elif inline_single_m:
-            id_range = [int(inline_single_m.group(1))]
-            addon_info = inline_single_m.group(2).strip()
-
+        id_range, addon_info = _parse_lgb_id_range_and_addon(next(iter(row_cells), ""), row_cells)
         if not id_range or not addon_info or addon_info == "-":
             return
-
         target_map = events if kind == "events" else protocols
         for nid in id_range:
             target_map[nid] = addon_info

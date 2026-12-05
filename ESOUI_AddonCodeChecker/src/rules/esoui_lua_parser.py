@@ -4,6 +4,7 @@ Argument-/Klammer-Splitter, Funktionsbody-Extraktor, Lexical-Scope-Builder
 und gemeinsamer XML-Inline-Script-Extraktor.
 """
 
+import functools
 import re
 from collections import defaultdict
 
@@ -21,6 +22,7 @@ def extract_xml_script_blocks(xml_content):
         yield str(m.group(1)), str(m.group(2) or ""), m.start(2)
 
 
+@functools.lru_cache(maxsize=64)
 def strip_lua_comments_and_strings_preserve_lines(content, keep_strings=False):
     """Single-pass Lua lexer stripping comments and optionally strings while keeping line numbers."""
     if not isinstance(content, str) or not content:
