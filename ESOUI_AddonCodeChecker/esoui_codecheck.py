@@ -32,6 +32,7 @@ from src.esoui_download_io import (
     read_cli_input_with_esc,
 )
 from src.esoui_ai_and_report import (
+    handle_last_command,
     handle_search_command,
     is_bp_multi_globals_enabled,
     print_addon_metadata,
@@ -185,7 +186,7 @@ def main_cli():
     print(f"{C.CYAN}Supported inputs (prefix with '{C.WHITE}force {C.CYAN}' to bypass filelist & ZIP cache):{C.RESET}")
     print(f"  - {C.WHITE}ESOUI URL{C.RESET}       : [force] {ESO_ADDON_DOWNLOADLINK_SEARCH_PREFIX}<addonId> (or {ESO_ADDON_DOWNLOADLINK_REPLACE_PREFIX}<addonId>/)")
     print(f"  - {C.WHITE}Direct ID{C.RESET}       : [force] dl <addonId>  (e.g. dl 5026, force dl 5026)")
-    print(f"  - {C.WHITE}Latest Addons{C.RESET}   : [force] last <1..{ESOUI_LATEST_MAX_ITEMS}> (e.g. last 2-5, force last 1, 3, 7)")
+    print(f"  - {C.WHITE}Latest Addons{C.RESET}   : [force] last <1..{ESOUI_LATEST_MAX_ITEMS} | query | dep ... | author ... | api ...> (e.g. last 2-5, last SimpleDPS)")
     print(f"  - {C.WHITE}Search Addons{C.RESET}   : [force] search <q1, q2> | search dep <d1, d2> | search author <a1, a2> | search api <v1, !v2>")
     print(f"  - {C.WHITE}Repeat Last{C.RESET}     : [force] repeat | repeat dl | repeat search")
     bp_state_lbl = f"{C.GREEN}ON{C.RESET}" if is_bp_multi_globals_enabled() else f"{C.YELLOW}OFF{C.RESET}"
@@ -265,15 +266,10 @@ def main_cli():
 
         executed_full_cmd = f"force {clean}" if force_flag else clean
 
-        if re.match(r'^last(?:\s+.*)?$', clean, flags=re.IGNORECASE):
-            spec_part = clean[4:].strip()
-            selected_ranks, err_msg = parse_last_selection_spec(spec_part, ESOUI_LATEST_MAX_ITEMS)
-            if err_msg:
-                print(f"{C.RED}-> Error: {err_msg}{C.RESET}")
-            else:
+        if re.match(r'^last(?:\s+.*)?$', clean, flags=re.IGNORECASE) and not os.path.exists(clean):
+            if handle_last_command(clean[4:].strip(), force_download=force_flag):
                 cmd_history["last_any"] = executed_full_cmd
                 _save_cmd_history(cmd_history)
-                process_latest_filelist_in_chunks(selected_ranks, spec_part, force_download=force_flag)
                 last_completed_target = normalized_target
             continue
 
@@ -351,18 +347,15 @@ def _run_txt_batch_file(txt_path):
                 print(f"{C.RED}[CRITICAL ERROR] Batch stopped at item {idx}: Missing target after 'force'!{C.RESET}")
                 break
 
-        if re.match(r'^last(?:\s+.*)?$', item_clean, flags=re.IGNORECASE):
+        if re.match(r'^last(?:\s+.*)?$', item_clean, flags=re.IGNORECASE) and not os.path.exists(item_clean):
             if filelist_last_used_in_batch:
                 print(f"{C.YELLOW}[SKIP] Duplicate '{item}' in TXT list (already executed once in this batch).{C.RESET}")
                 skipped_count += 1
                 continue
-            spec_part = item_clean[4:].strip()
-            selected_ranks, err_msg = parse_last_selection_spec(spec_part, ESOUI_LATEST_MAX_ITEMS)
-            if err_msg:
-                print(f"{C.RED}[CRITICAL ERROR] Batch stopped at item {idx}: {err_msg}{C.RESET}")
+            if not handle_last_command(item_clean[4:].strip(), force_download=item_force):
+                print(f"{C.RED}[CRITICAL ERROR] Batch stopped at item {idx}: Invalid or cancelled 'last' command '{item}'.{C.RESET}")
                 break
             filelist_last_used_in_batch = True
-            process_latest_filelist_in_chunks(selected_ranks, spec_part, force_download=item_force)
             continue
 
         if re.match(r'^search(?:\s+.*)?$', item_clean, flags=re.IGNORECASE) and not os.path.exists(item_clean):

@@ -26,6 +26,9 @@ class TestEsouiModularSmoke(unittest.TestCase):
             esoui_ram_index,
         )
 
+        from src.rules import esoui_report_bbcode, esoui_zos_rules
+        self.assertTrue(hasattr(esoui_zos_rules, "detect_zos_object_overrides"))
+        self.assertTrue(hasattr(esoui_report_bbcode, "_split_bbcode_report_into_posts"))
         self.assertTrue(hasattr(esoui_codecheck, "main_cli"))
         self.assertTrue(hasattr(esoui_ai_and_report, "process_addon"))
         self.assertTrue(hasattr(esoui_ram_index, "build_esoui_index_once"))
@@ -390,6 +393,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
 
     def test_08_wiki_event_filter_html_parser_and_session_sync(self):
         from src import esoui_lua_analyzer
+        from src.rules import esoui_zos_rules
 
         sample_html = (
             "<table>"
@@ -416,9 +420,9 @@ class TestEsouiModularSmoke(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             cache_json = os.path.join(tmp_dir, "wiki_event_filters.json")
-            with patch.object(esoui_lua_analyzer, "_WIKI_EVENT_FILTER_SESSION_LOADED", False), patch.object(
-                esoui_lua_analyzer, "_WIKI_DYNAMIC_EVENT_RULES", {}
-            ), patch.object(esoui_lua_analyzer, "WIKI_EVENT_FILTERS_CACHE_FILE", cache_json), patch(
+            with patch.object(esoui_zos_rules, "_WIKI_EVENT_FILTER_SESSION_LOADED", False), patch.object(
+                esoui_zos_rules, "_WIKI_DYNAMIC_EVENT_RULES", {}
+            ), patch.object(esoui_zos_rules, "WIKI_EVENT_FILTERS_CACHE_FILE", cache_json), patch(
                 "urllib.request.urlopen", return_value=_FakeResp()
             ) as mock_open:
                 filters_1, title_1 = esoui_lua_analyzer._get_event_filter_spec("EVENT_NEW_WIKI_TEST_EVENT")
