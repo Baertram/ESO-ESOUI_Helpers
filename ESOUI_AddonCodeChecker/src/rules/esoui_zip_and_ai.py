@@ -447,7 +447,7 @@ def _ensure_ollama_and_model_ready(model_name):
     except Exception as list_err:
         return False, f"Could not query installed Ollama models: {list_err}"
 
-        OLLAMA_PREFLIGHT_CACHE = (True, "Ready")
+    OLLAMA_PREFLIGHT_CACHE = (True, "Ready")
     return OLLAMA_PREFLIGHT_CACHE
 
 

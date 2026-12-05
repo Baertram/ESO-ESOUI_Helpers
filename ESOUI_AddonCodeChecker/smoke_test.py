@@ -1153,9 +1153,11 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 'function MiniMap.RegisterEvents()\n'
                 '    EVENT_MANAGER:RegisterForEvent("MiniMap", EVENT_PLAYER_ACTIVATED, MiniMap.OnPlayerActivated)\n'
                 '    CALLBACK_MANAGER:RegisterCallback("LAM-PanelControlsCreated", function() end)\n'
+                '    SLASH_COMMANDS["/minimapok"] = function() end\n'
                 'end\n'
                 'EVENT_MANAGER:RegisterForEvent("MiniMap", EVENT_ZONE_CHANGED, function() end)\n'
                 'CALLBACK_MANAGER:RegisterCallback("LAM-PanelOpened", function() end)\n'
+                'SLASH_COMMANDS["/minimapearly"] = function() end\n'
             )
             with open(os.path.join(addon_dir, "HideFriendStatus.lua"), "w", encoding="utf-8") as lf:
                 lf.write(callgraph_main)
@@ -1169,11 +1171,14 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 res_cg_ev = analyze_lua_file("HideFriendStatus/Events.lua", callgraph_events, tmp_dir, ctx_cg)
 
             self.assertNotIn("Callbacks/Events not registered from EVENT_ADD_ON_LOADED", res_cg_main)
-            self.assertIn('5: "MiniMap", EVENT_ZONE_CHANGED', res_cg_ev)
-            self.assertIn('6: "LAM-PanelOpened", Callback', res_cg_ev)
+            self.assertNotIn("Slash commands not registered from EVENT_ADD_ON_LOADED", res_cg_main)
+            self.assertIn('6: "MiniMap", EVENT_ZONE_CHANGED', res_cg_ev)
+            self.assertIn('7: "LAM-PanelOpened", Callback', res_cg_ev)
+            self.assertIn('Slash commands not registered from EVENT_ADD_ON_LOADED::(8: "/minimapearly")', res_cg_ev)
             bp_part_ev = next(iter(res_cg_ev.split("=== UNVERIFIED GLOBALS ===")))
             self.assertNotIn("EVENT_PLAYER_ACTIVATED", bp_part_ev)
             self.assertNotIn("LAM-PanelControlsCreated", bp_part_ev)
+            self.assertNotIn("/minimapok", bp_part_ev)
 
             # Non-library addon without EVENT_ADD_ON_LOADED must report 'EVENT_ADD_ON_LOADED missing'
             no_loaded_lua = "local x = 1\n"
@@ -1508,7 +1513,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
             with open(os.path.join(addon_dir, "SimpleDPS_UI.lua"), "w", encoding="utf-8") as uf_s:
                 uf_s.write(slash_cfg_lua)
             ctx_slash = collect_addon_context(tmp_dir)
-            self.assertEqual(ctx_slash.get("unreached_event_callbacks"), {})
+            self.assertEqual((ctx_slash.get("unreached_event_callbacks") or {}).get("events_callbacks"), {})
+            self.assertEqual((ctx_slash.get("unreached_event_callbacks") or {}).get("slash_commands"), {})
 
     def test_27_inner_table_name_fields_do_not_shadow_addon_name_via_local_alias(self):
         from src import esoui_ram_index
@@ -1617,6 +1623,35 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 self.assertNotIn("EVENT_ADD_ON_LOADED addonName", r_out)
                 self.assertNotIn("EVENT_ADD_ON_LOADED missing", r_out)
                 self.assertNotIn("Unregister EVENT_ADD_ON_LOADED", r_out)
+
+            # Same local function name 'OnAddOnLoaded' across two files with local AddonName constant must not collide
+            same_fn_a = (
+                'local AddonName = "FurysGuildToolset"\n'
+                'local function OnAddOnLoaded(_, addonName)\n'
+                '    if addonName ~= AddonName then return end\n'
+                '    EVENT_MANAGER:UnregisterForEvent("FGT_A", EVENT_ADD_ON_LOADED)\n'
+                'end\n'
+                'EVENT_MANAGER:RegisterForEvent("FGT_A", EVENT_ADD_ON_LOADED, OnAddOnLoaded)\n'
+            )
+            same_fn_b = (
+                'local function OnAddOnLoaded(_, addonName)\n'
+                '    if string.lower(addonName) ~= "furysguildtoolset" then return end\n'
+                '    EVENT_MANAGER:UnregisterForEvent("FGT_B", EVENT_ADD_ON_LOADED)\n'
+                'end\n'
+                'EVENT_MANAGER:RegisterForEvent("FGT_B", EVENT_ADD_ON_LOADED, OnAddOnLoaded)\n'
+            )
+            with open(os.path.join(main_dir, "PartA.lua"), "w", encoding="utf-8") as fa:
+                fa.write(same_fn_a)
+            with open(os.path.join(main_dir, "PartB.lua"), "w", encoding="utf-8") as fb:
+                fb.write(same_fn_b)
+            ctx_same = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_a = analyze_lua_file("FurysGuildToolset/PartA.lua", same_fn_a, tmp_dir, ctx_same)
+                res_b = analyze_lua_file("FurysGuildToolset/PartB.lua", same_fn_b, tmp_dir, ctx_same)
+            self.assertNotIn("EVENT_ADD_ON_LOADED addonName", res_a)
+            self.assertIn("EVENT_ADD_ON_LOADED addonName not compared against addon folder name (case-sensitive) (line 2)", res_b)
 
     def test_29_addon_table_name_not_overwritten_by_other_table_name(self):
         from src import esoui_ram_index

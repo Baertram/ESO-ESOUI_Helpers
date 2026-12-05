@@ -1408,6 +1408,7 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
     registers = []
     unregisters = []
     func_defs = {}
+    func_defs_by_file = {}
 
     scoped_symbols_cache = {manifest_stem: str_consts}
 
@@ -1474,6 +1475,9 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
             return _resolve_string_expr_at_pos(ns_expr, char_pos, clean_lua, merged_ns_consts, enclosing_owner_spans)
 
         for fn_key, (params, body, fn_ln, _) in _extract_all_lua_function_defs(clean_lua, all_global_tables).items():
+            func_defs_by_file[(rel_path, fn_key)] = (params, body, rel_path, fn_ln)
+            short_k = fn_key.split(".")[-1].split(":")[-1]
+            func_defs_by_file.setdefault((rel_path, short_k), (params, body, rel_path, fn_ln))
             if "." in fn_key or ":" in fn_key:
                 func_defs[fn_key] = (params, body, rel_path, fn_ln)
             else:
@@ -1549,6 +1553,7 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
         "registers": registers,
         "unregisters": unregisters,
         "func_defs": func_defs,
+        "func_defs_by_file": func_defs_by_file,
         "str_consts": str_consts,
         "manifest_stem": manifest_stem,
     }
@@ -1575,6 +1580,7 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
     root_inline_bodies = []
     seen_inline_bodies = set()
     all_registrations = []
+    all_slash_registrations = []
 
     def _append_inline_body(r_path, r_owner, r_body, start_ln=0, end_ln=0):
         if not r_body or len(root_inline_bodies) >= 256:
@@ -1762,7 +1768,13 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             ln = clean_lua.count("\n", 0, m.start()) + 1
             all_registrations.append((rel_path, ln, m.start(), close_pos, f"{cb_name_arg}, Callback"))
 
-    if not all_registrations:
+        slash_decl_rx = re.compile(r"\bSLASH_COMMANDS\s*\[([^\]]+)\]\s*=(?!=)")
+        for sm_decl in slash_decl_rx.finditer(clean_lua):
+            cmd_expr = sm_decl.group(1).strip()
+            ln = clean_lua.count("\n", 0, sm_decl.start()) + 1
+            all_slash_registrations.append((rel_path, ln, cmd_expr))
+
+    if not all_registrations and not all_slash_registrations:
         return {}
 
     xml_combined = str((addon_ctx or {}).get("xml_content") or "")
@@ -1841,7 +1853,18 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             if entry_str not in unreached_by_file[rel_path]:
                 unreached_by_file[rel_path].append(entry_str)
 
-    return dict(unreached_by_file)
+    unreached_slash_by_file = defaultdict(list)
+    for rel_path, ln, cmd_expr in all_slash_registrations:
+        is_reached = any(s_ln <= ln <= e_ln for s_ln, e_ln in reachable_spans_by_file.get(rel_path, ()))
+        if not is_reached:
+            entry_str = f"{ln}: {cmd_expr}"
+            if entry_str not in unreached_slash_by_file[rel_path]:
+                unreached_slash_by_file[rel_path].append(entry_str)
+
+    return {
+        "events_callbacks": dict(unreached_by_file),
+        "slash_commands": dict(unreached_slash_by_file),
+    }
 
 def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues):
     """Validates EVENT_ADD_ON_LOADED Register/Unregister pairs, callback parameter 2, and case-sensitive addon name check."""
@@ -1874,6 +1897,7 @@ def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, l
     registers = state.get("registers") or []
     unregisters = state.get("unregisters") or []
     func_defs = state.get("func_defs") or {}
+    func_defs_by_file = state.get("func_defs_by_file") or {}
     str_consts = state.get("str_consts") or {}
 
     file_regs = [r for r in registers if r.get("file") == norm_fn]
@@ -1943,6 +1967,7 @@ def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, l
         reg_ln = reg["line"]
         orig_reg = raw_lines.__getitem__(reg_ln - 1).strip() if (reg_ln - 1) < len(raw_lines) else reg.get("code", "")
         cb_params, cb_body = [], ""
+        cb_fn_ln = reg_ln
         cb_owner_table = ""
         if reg.get("cb_inline") is not None:
             cb_params, cb_body = reg["cb_inline"]
@@ -1973,12 +1998,15 @@ def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, l
             cb_key = reg.get("cb_expr", "")
             if "." in cb_key or ":" in cb_key:
                 cb_owner_table = re.split(r"[.:]", cb_key, maxsplit=1).__getitem__(0)
-            if cb_key in func_defs:
-                cb_params, cb_body, _, _ = func_defs[cb_key]
-            else:
-                short_cb = cb_key.split(".")[-1].split(":")[-1]
-                if short_cb in func_defs:
-                    cb_params, cb_body, _, _ = func_defs[short_cb]
+            short_cb = cb_key.split(".")[-1].split(":")[-1]
+            target_fn = (
+                func_defs_by_file.get((norm_fn, cb_key))
+                or func_defs_by_file.get((norm_fn, short_cb))
+                or func_defs.get(cb_key)
+                or func_defs.get(short_cb)
+            )
+            if target_fn:
+                cb_params, cb_body, _, cb_fn_ln = target_fn
 
         if not cb_params and not cb_body:
             continue
@@ -2003,8 +2031,20 @@ def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, l
         ]
 
         if not comparisons:
+            report_ln = reg_ln
+            report_code = orig_reg
+            lower_cmp_m = re.search(
+                rf"(?:string\.lower\s*\(\s*{esc_p}\s*\)|{esc_p}\s*:\s*lower\s*\(\s*\))",
+                cb_body,
+            )
+            if lower_cmp_m and cb_fn_ln:
+                rel_offset = cb_body.count("\n", 0, lower_cmp_m.start())
+                cand_ln = cb_fn_ln + rel_offset
+                if 1 <= cand_ln <= len(raw_lines):
+                    report_ln = cand_ln
+                    report_code = raw_lines.__getitem__(cand_ln - 1).strip()
             lua_issues.append(
-                f"EVENT_ADD_ON_LOADED addonName not compared against addon folder name (case-sensitive) (line {reg_ln}): (-- {orig_reg})"
+                f"EVENT_ADD_ON_LOADED addonName not compared against addon folder name (case-sensitive) (line {report_ln}): (-- {report_code})"
             )
             continue
 
@@ -2564,8 +2604,12 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
             addon_ctx=addon_ctx,
         )
         addon_ctx["unreached_event_callbacks"] = unreached_map
-    for u_entry in unreached_map.get(norm_lua_rel, ()):
+    ev_cb_unreached = unreached_map.get("events_callbacks") if isinstance(unreached_map, dict) and "events_callbacks" in unreached_map else (unreached_map or {})
+    slash_unreached = unreached_map.get("slash_commands") if isinstance(unreached_map, dict) and "slash_commands" in unreached_map else {}
+    for u_entry in ev_cb_unreached.get(norm_lua_rel, ()):
         sv_suggestions.append(f"Callbacks/Events not registered from EVENT_ADD_ON_LOADED::({u_entry})")
+    for s_entry in slash_unreached.get(norm_lua_rel, ()):
+        sv_suggestions.append(f"Slash commands not registered from EVENT_ADD_ON_LOADED::({s_entry})")
     _check_lua_libgroupbroadcast_ids(file_name, content, active_extract_dir, addon_ctx, lua_issues)
     _check_lua_global_variable_leaks(content, raw_lines, addon_ctx, lua_issues, move_to_table_hits=move_to_table_hits)
     lua_suggestions = sv_suggestions + _check_lua_global_tables_and_locals(

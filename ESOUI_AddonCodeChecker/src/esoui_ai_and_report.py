@@ -658,6 +658,11 @@ def _parse_findings_into_report_data(rel_path, category, raw_result, report_data
                 report_data.setdefault("unreached_event_callbacks_bp", defaultdict(list))[rel_norm].append(entry_payload)
                 report_data["_last_bp_rule"] = None
                 continue
+            if s.startswith("- Slash commands not registered from EVENT_ADD_ON_LOADED::(") and s.endswith(")"):
+                entry_payload = s[len("- Slash commands not registered from EVENT_ADD_ON_LOADED::("):-1].strip()
+                report_data.setdefault("unreached_slash_commands_bp", defaultdict(list))[rel_norm].append(entry_payload)
+                report_data["_last_bp_rule"] = None
+                continue
             if s.startswith("- "):
                 bp_header = s[2:].strip()
                 sv_bp_m = re.match(
@@ -814,6 +819,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
     dds_comp_grouped = report_data.get("dds_compression_grouped") or {}
     sv_bp_map = report_data.get("saved_variables_bp") or {}
     unreached_ev_cb_map = report_data.get("unreached_event_callbacks_bp") or {}
+    unreached_slash_map = report_data.get("unreached_slash_commands_bp") or {}
     has_bp = (
         bool(report_data["best_practices"])
         or bool(missing_addon_refs)
@@ -821,6 +827,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
         or bool(dds_comp_grouped)
         or bool(sv_bp_map)
         or bool(unreached_ev_cb_map)
+        or bool(unreached_slash_map)
         or (include_multi_globals and bool(report_data.get("bp_grouped_globals")))
     )
     if has_crit:
@@ -1097,6 +1104,18 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
                 short_fp = _strip_addon_root_prefix(f_path)
                 spoiler_parts.append(f"{lb}u{rb}{short_fp}{lb}/u{rb}")
                 for entry_txt in unreached_ev_cb_map[f_path]:
+                    spoiler_parts.append(f"{lb}*{rb}{entry_txt}")
+            spoiler_parts.extend([f"{lb}/list{rb}", f"{lb}/spoiler{rb}"])
+            out.append("\n".join(spoiler_parts))
+
+        if unreached_slash_map:
+            out.append("")
+            out.append(f"{lb}u{rb}Slash commands not registered from EVENT_ADD_ON_LOADED{lb}/u{rb}")
+            spoiler_parts = [f"{lb}spoiler{rb}", f"{lb}list{rb}"]
+            for f_path in sorted(unreached_slash_map.keys(), key=lambda x: x.lower()):
+                short_fp = _strip_addon_root_prefix(f_path)
+                spoiler_parts.append(f"{lb}u{rb}{short_fp}{lb}/u{rb}")
+                for entry_txt in unreached_slash_map[f_path]:
                     spoiler_parts.append(f"{lb}*{rb}{entry_txt}")
             spoiler_parts.extend([f"{lb}/list{rb}", f"{lb}/spoiler{rb}"])
             out.append("\n".join(spoiler_parts))
@@ -1532,12 +1551,14 @@ def _count_report_findings(report_data):
     dds_comp_map = report_data.get("dds_compression_grouped") or {}
     sv_bp_count_map = report_data.get("saved_variables_bp") or {}
     unreached_ev_cb_count_map = report_data.get("unreached_event_callbacks_bp") or {}
+    unreached_slash_count_map = report_data.get("unreached_slash_commands_bp") or {}
     bp_count = (
         sum(len(entries) for entries in bp_map.values())
         + sum(len(entries) for entries in missing_refs.values())
         + sum(len(entries) for entries in dds_comp_map.values())
         + sum(len(hits) for files_map in sv_bp_count_map.values() for hits in files_map.values())
         + sum(len(hits) for hits in unreached_ev_cb_count_map.values())
+        + sum(len(hits) for hits in unreached_slash_count_map.values())
         + len(report_data.get("hardcoded_lang_files") or ())
         + len(report_data.get("unverified_globals") or ())
     )
