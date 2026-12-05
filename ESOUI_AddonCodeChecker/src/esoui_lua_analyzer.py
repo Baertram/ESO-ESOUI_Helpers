@@ -47,21 +47,26 @@ from src.esoui_ram_index import (
     collect_dependency_globals,
     extract_resolved_xml_control_names,
     extract_virtual_controls_from_lua,
-    get_current_api_version,
     is_index_built,
 )
-
-# Optional lxml dependency for XSD validation helpers
-try:
-    from lxml import etree as lxml_etree
-    LXML_AVAILABLE = True
-except ImportError:
-    LXML_AVAILABLE = False
-    lxml_etree = None
-
-# Session caches for compiled XML schemas, AI queue trackers, and ESOUI Wiki event filter rules
-XML_SCHEMA_CACHE = {}
-XML_SCHEMA_WARNED = set()
+from src.rules.esoui_lua_parser import (
+    _build_line_local_scopes,
+    _collect_lua_local_identifiers,
+    _extract_all_lua_function_defs,
+    _extract_balanced_call_args,
+    _extract_lua_function_body_from_offset,
+    _extract_multiline_local_decls,
+    _split_top_level_lua_args,
+    extract_xml_script_blocks,
+    strip_lua_comments_and_strings_preserve_lines,
+    strip_lua_comments_preserve_lines,
+    strip_lua_strings_preserve_lines,
+)
+from src.rules.esoui_sv_and_external import (
+    _check_lua_other_addon_mutations,
+    _check_lua_saved_variables as _check_lua_saved_variables_impl,
+    _collect_world_name_aware_symbols,
+)
 
 BATCH_LEAK_TRACKER = defaultdict(list)
 BATCH_BEST_PRACTICE_TRACKER = defaultdict(list)
@@ -180,84 +185,7 @@ def _check_lua_libgroupbroadcast_ids(file_name, content, active_extract_dir, add
             lua_issues.append(f"LibGroupBroadcast Event [{eid}] conflict (line {ln}): ({desc})")
 
 
-def strip_lua_comments_and_strings_preserve_lines(content, keep_strings=False):
-    """Single-pass Lua lexer stripping comments and optionally strings while keeping line numbers."""
-    if not isinstance(content, str) or not content:
-        return ""
-
-    content = content.lstrip("\ufeff")
-    out = []
-    n = len(content)
-    i = 0
-
-    def _match_long_bracket(pos):
-        if pos >= n or content[pos] != '[':
-            return None
-        j = pos + 1
-        while j < n and content[j] == '=':
-            j += 1
-        if j < n and content[j] == '[':
-            return j - (pos + 1), j + 1
-        return None
-    while i < n:
-        ch = content[i]
-        if ch == '-' and i + 1 < n and content[i + 1] == '-':
-            lb = _match_long_bracket(i + 2)
-            if lb is not None:
-                eq_count, body_start = lb
-                close_seq = ']' + ('=' * eq_count) + ']'
-                end_pos = content.find(close_seq, body_start)
-                if end_pos == -1:
-                    out.append('\n' * content[i:].count('\n'))
-                    break
-                end_pos += len(close_seq)
-                out.append('\n' * content[i:end_pos].count('\n'))
-                i = end_pos
-                continue
-            nl_pos = content.find('\n', i + 2)
-            if nl_pos == -1:
-                break
-            out.append('\n')
-            i = nl_pos + 1
-            continue
-
-        if ch == '[':
-            lb = _match_long_bracket(i)
-            if lb is not None:
-                eq_count, body_start = lb
-                close_seq = ']' + ('=' * eq_count) + ']'
-                end_pos = content.find(close_seq, body_start)
-                if end_pos == -1:
-                    out.append(content[i:] if keep_strings else ('""' + '\n' * content[i:].count('\n')))
-                    break
-                end_pos += len(close_seq)
-                out.append(content[i:end_pos] if keep_strings else ('""' + '\n' * content[i:end_pos].count('\n')))
-                i = end_pos
-                continue
-        if ch in ('"', "'"):
-            quote = ch
-            j = i + 1
-            while j < n:
-                c = content[j]
-                if c == '\\':
-                    j += 2
-                    continue
-                if c == quote:
-                    j += 1
-                    break
-                if c == '\n':
-                    break
-                j += 1
-            segment = content[i:j]
-            out.append(segment if keep_strings else (quote + quote + '\n' * segment.count('\n')))
-            i = j
-            continue
-
-        out.append(ch)
-        i += 1
-
-    return "".join(out)
-
+# strip_lua_comments_and_strings_preserve_lines wird aus src.rules.esoui_lua_parser importiert
 
 def find_uncommented_libstub_hits(content):
     """Returns [(line_no, raw_line), ...] for active LibStub references outside LIBSTUB_EXCLUDED_FUNCTIONS."""
@@ -317,15 +245,7 @@ def check_for_uncommented_libstub(content):
     return bool(find_uncommented_libstub_hits(content))
 
 
-def strip_lua_comments_preserve_lines(content):
-    """Strips Lua single-line and long-bracket comments while preserving string literals and line numbers."""
-    return strip_lua_comments_and_strings_preserve_lines(content, keep_strings=True)
-
-
-def strip_lua_strings_preserve_lines(content):
-    """Strips Lua comments and replaces string literals with empty quotes while preserving line numbers."""
-    return strip_lua_comments_and_strings_preserve_lines(content, keep_strings=False)
-
+# strip_lua_comments_preserve_lines & strip_lua_strings_preserve_lines werden aus src.rules.esoui_lua_parser importiert
 
 def _detect_public_api_functions_on_globals(lua_texts_by_rel_path, all_global_tables):
     """Detects whether any global addon table exposes API-prefixed methods (direct def, local alias ref, or table literal)."""
@@ -842,66 +762,8 @@ def collect_addon_context(extract_dir):
         "missing_addon_loaded_files": missing_addon_loaded_files,
     }
 
+# _extract_multiline_local_decls & _collect_lua_local_identifiers werden aus src.rules.esoui_lua_parser importiert
 
-def _extract_multiline_local_decls(code_only):
-    """Extracts (end_line_idx, var_names_list) for single-line, semicolon-chained, and multi-line local declarations."""
-    lines = code_only.splitlines()
-    results = list()
-    idx = 0
-    total = len(lines)
-    start_rx = re.compile(r'\blocal\s+(?!function\b)')
-    while idx < total:
-        line_str = lines.__getitem__(idx)
-        matches = list(start_rx.finditer(line_str))
-        if not matches:
-            idx += 1
-            continue
-        max_cur_idx = idx
-        for m in matches:
-            collected_parts = list()
-            cur_idx = idx
-            first_rhs = line_str[m.end():]
-            while cur_idx < total:
-                seg = first_rhs if cur_idx == idx else lines.__getitem__(cur_idx)
-                stmt_seg = next(iter(seg.split(";", 1)))
-                m_assign = re.search(r'(?<![=!<>~])=(?!=)', stmt_seg)
-                if m_assign:
-                    lhs_part = stmt_seg[:m_assign.start()]
-                    collected_parts.append(lhs_part)
-                    break
-                collected_parts.append(stmt_seg)
-                if ";" in seg or not stmt_seg.rstrip().endswith(","):
-                    break
-                cur_idx += 1
-            if cur_idx > max_cur_idx:
-                max_cur_idx = cur_idx
-            joined_lhs = " ".join(collected_parts)
-            var_names = [
-                tok.strip()
-                for tok in joined_lhs.split(",")
-                if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', tok.strip()) and tok.strip() != "function"
-            ]
-            if var_names:
-                results.append((cur_idx, var_names))
-        idx = max_cur_idx + 1
-    return results
-
-def _collect_lua_local_identifiers(code_only):
-    """Collects local variables, function parameters, and loop variables in a Lua file."""
-    file_locals = set(re.findall(r'\blocal\s+function\s+([A-Za-z_][A-Za-z0-9_]*)', code_only))
-    for _, var_names in _extract_multiline_local_decls(code_only):
-        file_locals.update(var_names)
-    for param_list in re.findall(r'\bfunction(?:\s+[A-Za-z_][A-Za-z0-9_.:]*)?\s*\(([^)]*)\)', code_only):
-        for param in param_list.split(","):
-            clean_p = param.strip()
-            if clean_p and clean_p != "...":
-                file_locals.add(clean_p)
-    for loop_vars in re.findall(r'\bfor\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s+(?:in|=)', code_only):
-        for lv in loop_vars.split(","):
-            clean_lv = lv.strip()
-            if clean_lv:
-                file_locals.add(clean_lv)
-    return file_locals
 def find_repeated_globals_in_lua(content, raw_lines, all_addon_globals, ram_dict, undoc_set, std_libs):
     """Detects globals referenced >= 2 times in a file without a local alias."""
     code_only = strip_lua_comments_and_strings_preserve_lines(content, keep_strings=False)
@@ -953,204 +815,10 @@ def find_repeated_globals_in_lua(content, raw_lines, all_addon_globals, ram_dict
     return primary_findings, minor_stdlib_findings
 
 
-def _split_top_level_lua_args(arg_str):
-    """Splits a Lua argument list on top-level commas, respecting (), {}, [], and quotes."""
-    args = []
-    depth_p = depth_b = depth_s = 0
-    in_quote = None
-    esc = False
-    curr = []
-    for ch in arg_str:
-        if in_quote:
-            curr.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            curr.append(ch)
-        elif ch == "(":
-            depth_p += 1
-            curr.append(ch)
-        elif ch == ")":
-            depth_p = max(0, depth_p - 1)
-            curr.append(ch)
-        elif ch == "{":
-            depth_b += 1
-            curr.append(ch)
-        elif ch == "}":
-            depth_b = max(0, depth_b - 1)
-            curr.append(ch)
-        elif ch == "[":
-            depth_s += 1
-            curr.append(ch)
-        elif ch == "]":
-            depth_s = max(0, depth_s - 1)
-            curr.append(ch)
-        elif ch == "," and depth_p == 0 and depth_b == 0 and depth_s == 0:
-            args.append("".join(curr).strip())
-            curr = []
-        else:
-            curr.append(ch)
-    if curr:
-        args.append("".join(curr).strip())
-    return args
-def _extract_balanced_call_args(text, open_paren_pos):
-    """Returns (args_substring, close_paren_pos) starting at '(' or (None, -1)."""
-    n = len(text)
-    if open_paren_pos >= n or text[open_paren_pos] != "(":
-        return None, -1
-    depth = 0
-    in_quote = None
-    esc = False
-    for idx in range(open_paren_pos, n):
-        ch = text[idx]
-        if in_quote:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return text[open_paren_pos + 1:idx], idx
-    return None, -1
+# _split_top_level_lua_args, _extract_balanced_call_args & _extract_lua_function_body_from_offset werden aus src.rules.esoui_lua_parser importiert
 
+# _extract_all_lua_function_defs wird aus src.rules.esoui_lua_parser importiert
 
-def _extract_lua_function_body_from_offset(text, func_start_pos):
-    """Extracts (params_list, body_text) for a Lua function starting at 'function'."""
-    paren_pos = text.find("(", func_start_pos)
-    if paren_pos == -1:
-        return [], ""
-    params_raw, close_paren = _extract_balanced_call_args(text, paren_pos)
-    if params_raw is None:
-        return [], ""
-    params = [p.strip() for p in params_raw.split(",") if p.strip()]
-    token_rx = re.compile(r"\b(function|if|for|while|repeat|do|end|until)\b")
-    depth = 1
-    in_loop_hdr = False
-    body_start = close_paren + 1
-    for tm in token_rx.finditer(text, body_start):
-        tok = tm.group(1)
-        if tok in ("for", "while"):
-            depth += 1
-            in_loop_hdr = True
-        elif tok == "do":
-            if in_loop_hdr:
-                in_loop_hdr = False
-            else:
-                depth += 1
-        elif tok in ("function", "if", "repeat"):
-            depth += 1
-        elif tok in ("end", "until"):
-            if tok == "end":
-                in_loop_hdr = False
-            depth -= 1
-            if depth == 0:
-                return params, text[body_start:tm.start()]
-    return params, text[body_start:]
-
-
-def _extract_all_lua_function_defs(clean_lua, owner_tables=None):
-    """
-    Extracts all Lua function definitions across:
-      1) 'function Name(...)' / 'local function Name(...)' / 'function Obj.Name(...)' / 'function Obj:Name(...)'
-      2) 'Obj.Name = function(...)'
-      3) Table-literal fields 'Name = function(...)' and '["Name"] = function(...)' (resolving enclosing table names)
-    Returns dict mapping full_name & short_name -> (params_list, body_text, start_line_no, end_line_no).
-    """
-    defs = {}
-    if not clean_lua:
-        return defs
-
-    code_no_str = strip_lua_strings_preserve_lines(clean_lua)
-    table_ranges = []
-    tbl_rx = re.compile(r'\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{')
-    for tm in tbl_rx.finditer(code_no_str):
-        tbl_name = tm.group(1)
-        brace_pos = tm.end() - 1
-        depth = 0
-        end_brace = -1
-        max_tbl_end = min(len(code_no_str), brace_pos + 32768)
-        for idx in range(brace_pos, max_tbl_end):
-            ch = code_no_str.__getitem__(idx)
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end_brace = idx
-                    break
-        if end_brace > brace_pos:
-            table_ranges.append((brace_pos, end_brace, tbl_name))
-
-    def _find_enclosing_tables(pos):
-        owners = []
-        for s_pos, e_pos, t_name in table_ranges:
-            if s_pos < pos < e_pos:
-                owners.append(t_name)
-        for gt in (owner_tables or ()):
-            if gt and gt not in owners:
-                owners.append(gt)
-        return owners
-
-    def _store_def(full_name, params, body, start_ln, end_ln):
-        defs[full_name] = (params, body, start_ln, end_ln)
-        short_fn = full_name.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
-        defs.setdefault(short_fn, (params, body, start_ln, end_ln))
-
-    for fm in re.finditer(r'\b(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(', code_no_str):
-        full_fn = fm.group(1)
-        params, body = _extract_lua_function_body_from_offset(code_no_str, fm.start())
-        if ":" in full_fn and "self" not in params:
-            params = ["self"] + list(params)
-        start_ln = code_no_str.count("\n", 0, fm.start()) + 1
-        end_ln = start_ln + body.count("\n")
-        _store_def(full_fn, params, body, start_ln, end_ln)
-
-    for fm2 in re.finditer(r'\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*function\s*\(', code_no_str):
-        lhs_name = fm2.group(1)
-        fn_kw_pos = code_no_str.find("function", fm2.start())
-        if fn_kw_pos == -1:
-            continue
-        params, body = _extract_lua_function_body_from_offset(code_no_str, fn_kw_pos)
-        start_ln = code_no_str.count("\n", 0, fm2.start()) + 1
-        end_ln = start_ln + body.count("\n")
-        if "." in lhs_name:
-            _store_def(lhs_name, params, body, start_ln, end_ln)
-        else:
-            defs.setdefault(lhs_name, (params, body, start_ln, end_ln))
-            for owner in _find_enclosing_tables(fm2.start()):
-                defs[f"{owner}.{lhs_name}"] = (params, body, start_ln, end_ln)
-
-    for fm3 in re.finditer(r'\[\s*""\s*\]\s*=\s*function\s*\(', code_no_str):
-        orig_seg = clean_lua[fm3.start():fm3.start() + 80]
-        km3 = re.match(r'\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']\s*\]', orig_seg)
-        if not km3:
-            continue
-        key_name = km3.group(1)
-        fn_kw_pos = code_no_str.find("function", fm3.start())
-        if fn_kw_pos == -1:
-            continue
-        params, body = _extract_lua_function_body_from_offset(code_no_str, fn_kw_pos)
-        start_ln = code_no_str.count("\n", 0, fm3.start()) + 1
-        end_ln = start_ln + body.count("\n")
-        defs.setdefault(key_name, (params, body, start_ln, end_ln))
-        for owner in _find_enclosing_tables(fm3.start()):
-            defs[f"{owner}.{key_name}"] = (params, body, start_ln, end_ln)
-
-    return defs
 
 
 def _check_lua_event_filters(content, raw_lines, lua_suggestions, addon_ctx=None):
@@ -2099,12 +1767,8 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
 
     xml_combined = str((addon_ctx or {}).get("xml_content") or "")
     if xml_combined:
-        xml_handler_rx = re.compile(
-            r"<(On[A-Za-z0-9_]+|UpdateFunction|EasingFunction|Callback|Down|Up)\b[^>]*>(.*?)</\1>",
-            flags=re.DOTALL,
-        )
-        for xm in xml_handler_rx.finditer(xml_combined):
-            xml_lua_clean = strip_lua_comments_preserve_lines(xm.group(2) or "")
+        for _tag_n, xml_snippet, _off in extract_xml_script_blocks(xml_combined):
+            xml_lua_clean = strip_lua_comments_preserve_lines(xml_snippet)
             if xml_lua_clean.strip():
                 _append_inline_body("", "", xml_lua_clean, 0, 0)
 
@@ -2401,457 +2065,7 @@ def _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_is
             f"Inventory Context Menu Hook, instead of LibCustomMenu:RegisterContextMenu (line {ln}): (-- {orig})"
         )
 
-
-def _resolve_manifest_saved_variables_for_file(file_name, addon_ctx):
-    """Returns the set of SavedVariables declared in the nearest enclosing manifest for file_name."""
-    sv_by_dir = (addon_ctx or {}).get("saved_variables_by_dir") or {}
-    norm_fn = (file_name or "").replace("\\", "/").strip("/")
-    if sv_by_dir and norm_fn:
-        best_dir = None
-        best_svs = None
-        for m_dir, sv_set in sv_by_dir.items():
-            clean_dir = (m_dir or "").replace("\\", "/").strip("/")
-            if not clean_dir:
-                if best_dir is None:
-                    best_dir = ""
-                    best_svs = set(sv_set)
-            elif norm_fn.startswith(clean_dir + "/"):
-                if best_dir is None or len(clean_dir) > len(best_dir):
-                    best_dir = clean_dir
-                    best_svs = set(sv_set)
-        if best_svs is not None:
-            return best_svs
-    return set((addon_ctx or {}).get("saved_variables") or ())
-
-
-def _collect_world_name_aware_symbols(clean_code):
-    """Collects variables, functions, and nested lookup tables deriving from GetWorldName() or NA/EU/PTS servers."""
-    aware = {"GetWorldName"}
-    if not clean_code:
-        return aware
-
-    server_lit_rx = re.compile(r"""["'](?:NA|EU|PTS)(?:\s+Megaserver)?["']""")
-
-    def _register_world_symbol(sym_path):
-        clean_s = (sym_path or "").strip()
-        if not clean_s:
-            return
-        aware.add(clean_s)
-        parts = clean_s.split(".")
-        aware.add(parts.__getitem__(-1))
-        if len(parts) >= 2:
-            aware.add("self." + ".".join(parts[1:]))
-            aware.add("self." + parts.__getitem__(-1))
-
-    tok_rx = re.compile(
-        r"""(?:\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\{)|(\{)|(\})|(["'](?:NA|EU|PTS)(?:\s+Megaserver)?["'])|(\bGetWorldName\b)"""
-    )
-    table_stack = []
-    for tm in tok_rx.finditer(clean_code):
-        named_tbl, open_b, close_b, srv_lit, gwn = tm.groups()
-        if named_tbl:
-            parent_prefix = next((p for p in reversed(table_stack) if p), "")
-            full_path = f"{parent_prefix}.{named_tbl}" if (parent_prefix and "." not in named_tbl) else named_tbl
-            table_stack.append(full_path)
-        elif open_b:
-            table_stack.append("")
-        elif close_b:
-            if table_stack:
-                table_stack.pop()
-        elif (srv_lit or gwn) and table_stack:
-            for active_tbl in table_stack:
-                if active_tbl:
-                    _register_world_symbol(active_tbl)
-
-    assign_rx = re.compile(r"(?:^|[;\n])\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=(?!=)\s*([^\r\n;]+)")
-    for _ in range(4):
-        changed = False
-        for m in assign_rx.finditer(clean_code):
-            lhs = m.group(1).strip()
-            rhs = m.group(2).strip()
-            rhs_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_.]*\b", rhs))
-            if server_lit_rx.search(rhs) or bool(rhs_tokens & aware):
-                before_len = len(aware)
-                _register_world_symbol(lhs)
-                if len(aware) > before_len:
-                    changed = True
-        if not changed:
-            break
-
-    for fn_key, (_, fn_body, _, _) in _extract_all_lua_function_defs(clean_code).items():
-        body_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_.]*\b", fn_body))
-        if server_lit_rx.search(fn_body) or bool(body_tokens & aware):
-            _register_world_symbol(fn_key)
-
-    return aware
-
-
-def _collect_addon_own_used_svs(addon_ctx, str_consts):
-    """Collects SavedVariables names declared in own manifests that are actively initialized/used in the addon."""
-    own_used = set()
-    manifest_svs = set((addon_ctx or {}).get("saved_variables") or ())
-    if not manifest_svs:
-        return own_used
-    for sym_val in (str_consts or {}).values():
-        if isinstance(sym_val, str) and sym_val in manifest_svs:
-            own_used.add(sym_val)
-    return own_used
-
-
-def _find_sv_ref_mutations_in_lua(clean_code, raw_lines, ref_exprs, direct_sv_name=None, scoped_local_spans=None):
-    """
-    Finds line numbers where any long-lived alias in ref_exprs (e.g. 'state.ntyMapSettings'),
-    direct_sv_name, or any scope-bound local variable (var_name, start_ln, end_ln) is mutated.
-    Returns sorted list of (line_no, orig_line).
-    """
-    code_no_str = strip_lua_strings_preserve_lines(clean_code)
-    lines = code_no_str.splitlines()
-    hits = {}
-    targets = {r.strip() for r in (ref_exprs or ()) if r and r.strip()}
-    if direct_sv_name:
-        targets.add(direct_sv_name)
-        targets.add(f'_G["{direct_sv_name}"]')
-        targets.add(f"_G['{direct_sv_name}']")
-
-    for ref in sorted(targets, key=len, reverse=True):
-        esc_r = re.escape(ref)
-        assign_rx = re.compile(
-            rf"(?<![A-Za-z0-9_.]){esc_r}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])+\s*=(?!=)"
-        )
-        tbl_mut_rx = re.compile(
-            rf"\btable\.(?:insert|remove|sort)\s*\(\s*{esc_r}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*[,)]"
-        )
-        for idx, line in enumerate(lines, 1):
-            if assign_rx.search(line) or tbl_mut_rx.search(line):
-                if idx not in hits:
-                    hits[idx] = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
-
-    for loc_var, s_ln, e_ln in (scoped_local_spans or ()):
-        esc_l = re.escape(loc_var)
-        assign_rx = re.compile(
-            rf"(?<![A-Za-z0-9_.]){esc_l}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])+\s*=(?!=)"
-        )
-        tbl_mut_rx = re.compile(
-            rf"\btable\.(?:insert|remove|sort)\s*\(\s*{esc_l}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*[,)]"
-        )
-        for idx in range(max(1, s_ln), min(len(lines), e_ln) + 1):
-            line = lines.__getitem__(idx - 1)
-            if assign_rx.search(line) or tbl_mut_rx.search(line):
-                if idx not in hits:
-                    hits[idx] = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
-
-    return sorted(hits.items(), key=lambda it: next(iter(it)))
-
-
-def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, lua_suggestions):
-    """Validates ZO_SavedVars:New* usage, manifest SavedVariables matching, foreign SV mutations, and server separation."""
-    clean_code = strip_lua_comments_preserve_lines(content)
-    norm_fn = (file_name or "").replace("\\", "/")
-    manifest_svs = _resolve_manifest_saved_variables_for_file(norm_fn, addon_ctx)
-    owning_stem = _resolve_owning_addon_name(norm_fn, addon_ctx)
-    str_consts = dict((addon_ctx or {}).get("string_symbols") or {})
-    str_consts.update(
-        _collect_addon_string_symbols(
-            [(norm_fn, clean_code)],
-            all_global_tables=(addon_ctx or {}).get("all_global_tables"),
-            manifest_stem=owning_stem,
-        )
-    )
-    aware_syms = set((addon_ctx or {}).get("world_aware_symbols") or ()) | _collect_world_name_aware_symbols(clean_code)
-    dep_globals_map = (addon_ctx or {}).get("dep_globals_map") or {}
-    addon_has_own_sv = bool(manifest_svs) and bool(
-        _collect_addon_own_used_svs(addon_ctx, str_consts)
-        or any(re.search(r"\b" + re.escape(sv) + r"\b", clean_code) for sv in manifest_svs)
-    )
-
-    func_spans = []
-    for _fn_k, (_p, _b, s_ln, e_ln) in _extract_all_lua_function_defs(clean_code).items():
-        func_spans.append((s_ln, e_ln))
-
-    def _enclosing_span_for_line(target_ln):
-        best = (1, len(raw_lines))
-        for s_ln, e_ln in func_spans:
-            if s_ln <= target_ln <= e_ln and (e_ln - s_ln) <= (best.__getitem__(1) - best.__getitem__(0)):
-                best = (s_ln, e_ln)
-        return best
-
-    sv_call_rx = re.compile(r"\bZO_SavedVars\s*:\s*(New[A-Za-z0-9_]*)\s*\(")
-    sv_calls = []
-    for m in sv_call_rx.finditer(clean_code):
-        method_name = m.group(1)
-        args_raw, _ = _extract_balanced_call_args(clean_code, m.end() - 1)
-        args = _split_top_level_lua_args(args_raw) if args_raw is not None else []
-        ln = clean_code.count("\n", 0, m.start()) + 1
-        orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
-        line_prefix = clean_code[:m.start()].rsplit("\n", 1).__getitem__(-1)
-        lhs_m = re.search(r"(local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*$", line_prefix)
-        assigned_lhs = lhs_m.group(2).strip() if lhs_m else ""
-        is_local_lhs = bool(lhs_m and lhs_m.group(1))
-        sv_calls.append((ln, method_name, args, orig, assigned_lhs, is_local_lhs))
-
-    initialized_sv_tables = set()
-    foreign_sv_refs = defaultdict(set)
-    foreign_sv_scoped_locals = defaultdict(list)
-    foreign_sv_new_calls = {}
-
-    for ln, method_name, args, orig, assigned_lhs, is_local_lhs in sv_calls:
-        resolved_sv = None
-        if args:
-            first_arg = next(iter(args)).strip()
-            resolved_sv = _resolve_lua_string_expr(first_arg, str_consts)
-
-        is_foreign_sv = False
-        if resolved_sv is not None and resolved_sv not in manifest_svs:
-            is_known_external_sv = resolved_sv in dep_globals_map
-            if addon_has_own_sv or is_known_external_sv:
-                is_foreign_sv = True
-                foreign_sv_new_calls[resolved_sv] = (ln, orig)
-                if assigned_lhs:
-                    if is_local_lhs or "." not in assigned_lhs:
-                        s_ln, e_ln = _enclosing_span_for_line(ln)
-                        foreign_sv_scoped_locals[resolved_sv].append((assigned_lhs, s_ln, e_ln))
-                    else:
-                        foreign_sv_refs[resolved_sv].add(assigned_lhs)
-            elif not manifest_svs:
-                lua_issues.append(
-                    f"SavedVariables::SV name not mentioned in manifest ## SavedVariables (line {ln}): (-- {orig})"
-                )
-            else:
-                lua_issues.append(
-                    f"SavedVariables::SV name does not match manifest (line {ln}): (-- {orig})"
-                )
-        elif resolved_sv is not None:
-            initialized_sv_tables.add(resolved_sv)
-        if not is_foreign_sv:
-            if method_name.startswith("NewCharacter") and method_name != "NewCharacterIdSettings":
-                lua_issues.append(
-                    f"SavedVariables::Old character names used instead rename-safe character Ids (line {ln}): (-- {orig})"
-                )
-            if method_name == "NewAccountWide":
-                args_joined = ", ".join(args)
-                has_server_scope = any(
-                    re.search(r"\b" + re.escape(sym) + r"\b", args_joined) for sym in aware_syms
-                )
-                if not has_server_scope:
-                    lua_suggestions.append(
-                        f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
-                    )
-
-    alias_assign_rx = re.compile(r"(?:^|[;\n])\s*(local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=(?!=)\s*([A-Za-z_][A-Za-z0-9_.]*)\s*(?:$|;|\n)")
-    for f_sv in list(foreign_sv_new_calls.keys()):
-        refs = foreign_sv_refs[f_sv]
-        scoped_list = foreign_sv_scoped_locals[f_sv]
-        for _ in range(3):
-            added = False
-            for am in alias_assign_rx.finditer(clean_code):
-                is_loc_a = bool(am.group(1))
-                dst_ref, src_ref = am.group(2).strip(), am.group(3).strip()
-                a_ln = clean_code.count("\n", 0, am.start()) + 1
-                src_in_scope = (src_ref in refs) or any(
-                    lv == src_ref and s_l <= a_ln <= e_l for lv, s_l, e_l in scoped_list
-                )
-                if not src_in_scope:
-                    continue
-                if is_loc_a or "." not in dst_ref:
-                    s_l, e_l = _enclosing_span_for_line(a_ln)
-                    entry = (dst_ref, s_l, e_l)
-                    if entry not in scoped_list:
-                        scoped_list.append(entry)
-                        added = True
-                elif dst_ref not in refs:
-                    refs.add(dst_ref)
-                    added = True
-            if not added:
-                break
-
-    for f_sv, (new_ln, new_orig) in foreign_sv_new_calls.items():
-        mut_hits = _find_sv_ref_mutations_in_lua(
-            clean_code,
-            raw_lines,
-            foreign_sv_refs.get(f_sv),
-            direct_sv_name=f_sv,
-            scoped_local_spans=foreign_sv_scoped_locals.get(f_sv),
-        )
-        if mut_hits:
-            for m_ln, m_orig in mut_hits:
-                lua_issues.append(
-                    f"SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line {m_ln}): (-- {m_orig} [from {f_sv} @ line {new_ln}])"
-                )
-
-    for ln, method_name, args, orig, _lhs, _is_loc in sv_calls:
-        first_arg = next(iter(args)).strip() if args else ""
-        resolved_sv = _resolve_lua_string_expr(first_arg, str_consts) if first_arg else None
-        if resolved_sv is None:
-            continue
-        in_any_func = any(s_ln <= ln <= e_ln for s_ln, e_ln in func_spans)
-        if not in_any_func:
-            lua_issues.append(
-                f"SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line {ln}): (-- {orig})"
-            )
-
-    if not manifest_svs:
-        return
-
-    has_world_in_file = any(
-        re.search(r"\b" + re.escape(sym) + r"\b", clean_code) for sym in aware_syms
-    )
-    if has_world_in_file:
-        return
-
-    for sv_name in sorted(manifest_svs):
-        if sv_name in initialized_sv_tables:
-            continue
-        esc_sv = re.escape(sv_name)
-        manual_access_rx = re.compile(
-            rf"""(?:\b{esc_sv}\s*(?:\[|\.)|\b_G\s*\[\s*["']{esc_sv}["']\s*\]\s*(?:\[|\.|=))"""
-        )
-        m_acc = manual_access_rx.search(clean_code)
-        if m_acc:
-            ln = clean_code.count("\n", 0, m_acc.start()) + 1
-            orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
-            lua_suggestions.append(
-                f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
-            )
-
-
-def _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, lua_issues):
-    """Flags direct mutations of another addon's global table or overrides of ZOs object methods."""
-    dep_globals_map = (addon_ctx or {}).get("dep_globals_map") or {}
-    own_tables = set((addon_ctx or {}).get("all_global_tables") or ())
-    own_svs = set((addon_ctx or {}).get("saved_variables") or ())
-    for mf in (addon_ctx or {}).get("root_addon_manifests") or []:
-        own_tables.add(os.path.splitext(os.path.basename(mf)).__getitem__(0))
-    for mf in (addon_ctx or {}).get("root_txt_manifests") or []:
-        own_tables.add(os.path.splitext(os.path.basename(mf)).__getitem__(0))
-
-    clean_code = strip_lua_comments_preserve_lines(content)
-    code_no_str = strip_lua_strings_preserve_lines(clean_code)
-    lines = code_no_str.splitlines()
-    file_locals = _collect_lua_local_identifiers(code_no_str)
-
-    for ov_ln, ov_orig in detect_zos_object_overrides(clean_code, code_no_str, raw_lines):
-        lua_issues.append(
-            f"Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line {ov_ln}): (-- {ov_orig})"
-        )
-
-    # ZOs-Singleton- & Dialog-Override-Erkennung wurde in src/rules/esoui_zos_rules.py ausgelagert
-
-    external_globals = {
-        g for g in dep_globals_map.keys()
-        if g
-        and len(g) >= 3
-        and g not in own_tables
-        and g not in own_svs
-        and g not in file_locals
-        and g not in ESOUI_RAM_DICTIONARY
-        and g not in ESOUI_UNDOCUMENTED_SET
-        and g not in LUA_STD_LIBS
-        and g not in LUA_KEYWORDS
-    }
-    if not external_globals:
-        return
-
-    alias_to_ext = {}
-    alias_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)\s*(?:$|;|\n)")
-    for am in alias_rx.finditer(code_no_str):
-        lhs_a, rhs_a = am.group(1), am.group(2)
-        root_rhs = next(iter(rhs_a.split(".", 1)))
-        if root_rhs in external_globals and lhs_a not in own_tables:
-            alias_to_ext[lhs_a] = root_rhs
-
-    tracked_roots = external_globals | set(alias_to_ext.keys())
-    if not tracked_roots:
-        return
-
-    roots_alt = "|".join(re.escape(r) for r in sorted(tracked_roots, key=len, reverse=True))
-    field_assign_rx = re.compile(
-        rf"(?<![A-Za-z0-9_.])({roots_alt})(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])+\s*=(?!=)"
-    )
-    func_override_rx = re.compile(
-        rf"\bfunction\s+({roots_alt})\s*[.:]\s*[A-Za-z_][A-Za-z0-9_]*\s*\("
-    )
-    g_bracket_assign_rx = re.compile(
-        r"""_G\s*\[\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\](?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*=(?!=)"""
-    )
-
-    hit_lines = set()
-    for idx, line in enumerate(lines, 1):
-        for rx in (field_assign_rx, func_override_rx):
-            m = rx.search(line)
-            if m:
-                hit_lines.add(idx)
-                break
-        if idx not in hit_lines:
-            orig_ln = raw_lines.__getitem__(idx - 1) if (idx - 1) < len(raw_lines) else ""
-            gm = g_bracket_assign_rx.search(orig_ln)
-            if gm and gm.group(1) in external_globals:
-                hit_lines.add(idx)
-
-    for ln in sorted(hit_lines):
-        orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
-        lua_issues.append(
-            f"Other addon data changed - NEVER do that w/o asking the author first! (line {ln}): (-- {orig})"
-        )
-
-
-def _build_line_local_scopes(code_only):
-    """
-    Computes per-line active sets of valid local variables, loop variables,
-    and function parameters (including multi-line parameter lists) in the enclosing lexical scope.
-    """
-    lines = code_only.splitlines()
-    active_scopes = [set()]
-    line_scopes = []
-    block_rx = re.compile(r'\b(function|if|for|while|repeat|do)\b|\b(end|until)\b')
-
-    func_params_by_start_line = defaultdict(list)
-    for m_fn in re.finditer(r'\bfunction(?:\s+[A-Za-z_][A-Za-z0-9_.:]*)?\s*\(', code_only):
-        open_paren_pos = m_fn.end() - 1
-        params_raw, _ = _extract_balanced_call_args(code_only, open_paren_pos)
-        if params_raw is not None:
-            start_ln_idx = code_only.count("\n", 0, m_fn.start())
-            params = {
-                p.strip()
-                for p in params_raw.split(",")
-                if p.strip() and p.strip() not in ("...", "_")
-            }
-            func_params_by_start_line[start_ln_idx].append(params)
-
-    multiline_decls_by_end = defaultdict(list)
-    for end_i, v_list in _extract_multiline_local_decls(code_only):
-        multiline_decls_by_end[end_i].append((end_i, v_list))
-
-    for line_idx, line in enumerate(lines):
-        stripped = line.strip()
-
-        if stripped.startswith("local function "):
-            m_lf = re.match(r'^local\s+function\s+([A-Za-z_][A-Za-z0-9_]*)', stripped)
-            if m_lf:
-                active_scopes[-1].add(m_lf.group(1))
-
-        for params in func_params_by_start_line.get(line_idx, ()):
-            active_scopes.append(set(params))
-
-        m_for = re.match(r'^for\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s+(?:in|=)\b', stripped)
-        if m_for:
-            fvars = {v.strip() for v in m_for.group(1).split(",") if v.strip()}
-            active_scopes.append(fvars)
-
-        line_scopes.append(set().union(*active_scopes))
-
-        for decl_end_idx, decl_vars in multiline_decls_by_end.get(line_idx, ()):
-            for clean_v in decl_vars:
-                active_scopes[-1].add(clean_v)
-                line_scopes[-1].add(clean_v)
-        for bm in block_rx.finditer(line):
-            b_open, b_close = bm.groups()
-            if b_open in ("if", "while", "repeat", "do"):
-                active_scopes.append(set())
-            elif b_close in ("end", "until") and len(active_scopes) > 1:
-                active_scopes.pop()
-
-    return line_scopes
-
+# _build_line_local_scopes wird aus src.rules.esoui_lua_parser importiert
 
 def _check_lua_global_variable_leaks(content, raw_lines, addon_ctx, lua_issues, move_to_table_hits=None):
     """
@@ -3324,7 +2538,17 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
 
     move_to_table_hits = []
     sv_suggestions = []
-    _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, sv_suggestions)
+    _check_lua_saved_variables_impl(
+        file_name,
+        content,
+        raw_lines,
+        addon_ctx,
+        lua_issues,
+        sv_suggestions,
+        resolve_owning_addon_fn=_resolve_owning_addon_name,
+        collect_string_symbols_fn=_collect_addon_string_symbols,
+        resolve_string_expr_fn=_resolve_lua_string_expr,
+    )
     _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_issues)
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)

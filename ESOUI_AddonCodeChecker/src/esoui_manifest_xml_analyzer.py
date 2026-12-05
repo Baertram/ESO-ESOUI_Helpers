@@ -25,6 +25,7 @@ from src.esoui_filelist_search import (
     resolve_dependency_online_package,
 )
 from src.esoui_lua_analyzer import analyze_lua_file, collect_addon_context
+from src.rules.esoui_lua_parser import extract_xml_script_blocks
 
 from src.esoui_ram_index import (
     ESOUI_RAM_DICTIONARY,
@@ -331,14 +332,11 @@ def _extract_xml_inline_lua_leaks(content, addon_ctx):
         build_esoui_index_once()
     allowed_globals = set(addon_ctx.get("all_global_tables", set())) | set(ESOUI_RAM_DICTIONARY.keys()) | ESOUI_UNDOCUMENTED_SET
 
-    handler_pat = re.compile(r'<(On[A-Za-z0-9_]+|UpdateFunction|EasingFunction|Callback|Down|Up)\b[^>]*>(.*?)</\1>', flags=re.DOTALL)
     assign_pat = re.compile(r'^\s*(?!local\s)([A-Za-z_][A-Za-z0-9_]*)\s*=[^=]', flags=re.MULTILINE)
     func_def_pat = re.compile(r'^\s*(?!local\s)function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(', flags=re.MULTILINE)
 
     raw_lines = content.splitlines()
-    for match in handler_pat.finditer(content):
-        tag_name, lua_snippet = str(match.group(1)), str(match.group(2))
-        snippet_start_offset = match.start(2)
+    for tag_name, lua_snippet, snippet_start_offset in extract_xml_script_blocks(content):
         declared_locals = {"self"}
         for decl in re.findall(r'\blocal\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)', lua_snippet):
             for item in decl.split(","):
