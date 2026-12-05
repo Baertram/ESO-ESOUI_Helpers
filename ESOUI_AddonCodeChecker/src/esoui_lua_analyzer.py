@@ -3218,6 +3218,8 @@ def _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, l
     zos_init_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)")
     for zm in zos_init_rx.finditer(code_no_str):
         lhs_z, rhs_z = zm.group(1), zm.group(2)
+        if rhs_z in ("ZO_DeepTableCopy", "ZO_ShallowTableCopy"):
+            continue
         root_z = next(iter(rhs_z.split(".", 1)))
         if root_z == "ESO_Dialogs":
             orig_z_ln = raw_lines.__getitem__(code_no_str.count("\n", 0, zm.start())) if raw_lines else ""

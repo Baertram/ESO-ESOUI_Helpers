@@ -2153,6 +2153,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 "    local extVars = {}\n"
                 "    extVars.ownedHouses = 99\n"
                 "end\n"
+                'local travel = ZO_DeepTableCopy(ESO_Dialogs["FAST_TRAVEL_CONFIRM"])\n'
+                "travel.finishedCallback = function(dialog) end\n"
                 "local panAndZoom = ZO_WorldMap_GetPanAndZoom()\n"
                 "function panAndZoom:ComputeMaxZoom() return 1 end\n"
             )
@@ -2190,7 +2192,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertNotIn("SV overwrites accross servers", res_f_read)
             self.assertNotIn("SV of other addon changed", res_f_read)
             self.assertNotIn("Other addon data changed", res_f_read)
-            self.assertIn("Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line 12)", res_f_read)
+            self.assertNotIn("(line 12)", res_f_read)
+            self.assertIn("Overriding global ESO function: Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (line 14)", res_f_read)
             self.assertNotIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 4)", res_f_write)
             self.assertIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 9)", res_f_write)
             self.assertIn("Other addon data changed - NEVER do that w/o asking the author first! (line 11)", res_f_write)

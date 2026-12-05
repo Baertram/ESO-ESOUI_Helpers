@@ -7,7 +7,7 @@ A modular, cross-platform (**Windows, macOS, and Linux**) Python CLI tool for do
 ## Features
 
 - **MMOUI v4 `filelist.json` Integration (with 15-min RAM & Disk Cache)**
-  - **`last <spec>`**: Fetches the top 200 live updated add-ons sorted by `lastUpdate` (supports single ranks, comma/space lists, and ranges like `last 5`, `last 1-5 8 10-12`).
+  - **`last <spec | query>`**: Fetches the top 200 live updated add-ons sorted by `lastUpdate` — supports numeric ranks/ranges (`last 5`, `last 1-5 8 10-12`) **and** instant filtering within the latest 200 updates (`last SimpleDPS`, `last dep LibAddonMenu-2.0`, `last author Baertram`, `last api !101051`; auto-checks a single match or prompts when multiple match).
   - **`search <q1, q2>`**: Searches live add-ons by title, author, or ID (with 3-stage `+` regex/literal/wildcard fallback).
   - **`search dep <d1, d2>`**: Finds all add-ons depending on specific libraries (e.g. `search dep LibAddonMenu-2.0`).
   - **`search author <a1, a2>`**: Filters add-ons by author name(s) (e.g. `search author Baertram`).
@@ -35,12 +35,13 @@ A modular, cross-platform (**Windows, macOS, and Linux**) Python CLI tool for do
     - Inspects `.dds` texture headers for valid dimensions (width & height divisible by 4) and recommends `DXT5` or `DXT3` compression over `DXT1` / uncompressed RGBA.
     - Detects legacy `.font` files and recommends migrating to `.slug` files.
   - **Lua Static Rules**:
-    - **Global Scope & Naming Hygiene**: Detects missing `local` declarations (including multi-line, semicolon-chained, and inline closure variables), multiple global addon tables, leaked global functions (respecting forward declarations like `local fnA, fnB`), vanilla ESO function overrides (`ZO_*` / API functions -> `ZO_PreHook` / `SecurePostHook`), and non-unique / too short global names (`< 6` chars or not anchored/acronym-matched to the add-on name).
+    - **Global Scope & Naming Hygiene**: Detects missing `local` declarations (including multi-line, semicolon-chained, and inline closure variables), multiple global addon tables, leaked global functions (respecting forward declarations like `local fnA, fnB`), vanilla ESO function/method/dialog overrides (`ZO_*`, ZOs object instances, and uncopied `ESO_Dialogs` entries -> `ZO_PreHook` / `ZO_PostHook` / `SecurePostHook`, while allowing `ZO_DeepTableCopy`/`ZO_ShallowTableCopy` custom dialogs), and non-unique / too short global names (`< 6` chars or not anchored/acronym-matched to the add-on name).
+    - **Cross-Add-on Mutation Protection**: Flags direct modifications of another add-on's global table or methods (`Other addon data changed - NEVER do that w/o asking the author first!`) while allowing read-only access and local shadowing.
     - **Single-File Strict-Local Detection**: Detects single-file add-ons without `Bindings.xml`, XML global usage, or public API methods (`get*`, `set*`, `is*`, etc.) and instructs keeping everything strictly `local`.
     - **`EVENT_ADD_ON_LOADED` Lifecycle & Call-Graph Validation**:
-      - Verifies matching `RegisterForEvent` / `UnregisterForEvent` namespaces across files (resolving local aliases, table fields, and concatenations), callback `addonName` parameter presence, and case-sensitive comparison against the owning add-on/sub-addon manifest name.
+      - Verifies matching `RegisterForEvent` / `UnregisterForEvent` namespaces across files (resolving local aliases, table fields, concatenations, and callback `eventCode` variables), callback `addonName` parameter presence, and case-sensitive comparison against the owning add-on/sub-addon manifest name.
       - Tracks the add-on-wide call graph starting from `EVENT_ADD_ON_LOADED` and `EVENT_ADDONS_LOADED` (including follow-up functions and nested event/callback handlers) and flags `RegisterForEvent` / `CALLBACK_MANAGER:RegisterCallback` calls executed outside that load chain.
-    - **SavedVariables Validation**: Flags deprecated `ZO_SavedVars:NewCharacter*` methods (except `NewCharacterIdSettings`), mismatches between `ZO_SavedVars` table names and manifest `## SavedVariables:`, and missing server-scoping (`GetWorldName()` / `NA` / `EU` / `PTS`) on account-wide SavedVariables.
+    - **SavedVariables Validation**: Flags deprecated `ZO_SavedVars:NewCharacter*` methods (except `NewCharacterIdSettings`), mismatches between `ZO_SavedVars` table names and manifest `## SavedVariables:`, scope-aware writes to another add-on's SavedVariables (`SV of other addon changed - NEVER do that w/o asking the author first!`, while allowing read-only access), and missing server-scoping (`GetWorldName()` / `NA` / `EU` / `PTS`) on account-wide SavedVariables.
     - **ESO Event Filters (`RegisterForEvent` / `AddFilterForEvent`)**: Syncs filter mappings from the ESOUI Wiki and flags missing event filters or redundant Lua-side parameter/unit-tag checks in event callbacks.
     - **Inventory Context Menu Hook Check**: Flags manual `ZO_PreHook` / `SecurePostHook` / overrides on `ZO_InventorySlot_ShowContextMenu` and recommends `LibCustomMenu:RegisterContextMenu`.
     - **LibGroupBroadcast ID Conflict Check**: Validates `DeclareProtocol` and `DeclareCustomEvent` IDs against the live ESOUI Wiki `LibGroupBroadcast_IDs` table.
@@ -142,7 +143,7 @@ python esoui_codecheck.py
 | :--- | :--- | :--- |
 | `dl <spec>` | `dl 5026` / `dl 630 3586` / `dl 630-632` | Lookup metadata & check add-on(s) by ESOUI ID |
 | `<ESOUI URL>` | `https://esoui.com` | Download & check add-on from ESOUI URL |
-| `last <spec>` | `last 1-5 8 10-12` | Check top 200 live updated add-ons by rank |
+| `last <spec \| query>` | `last 1-5 8 10-12` / `last author Baertram` | Check top 200 live updated add-ons by rank or search filter |
 | `search <terms>` | `search LibAddonMenu, Master Merchant` | Search live add-ons by title, author, or ID |
 | `search dep <terms>` | `search dep LibAddonMenu-2.0` | Search live add-ons by dependency |
 | `search author <terms>` | `search author Baertram` | Search live add-ons by author |
