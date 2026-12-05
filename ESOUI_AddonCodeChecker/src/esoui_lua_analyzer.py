@@ -2340,12 +2340,34 @@ def _collect_addon_loaded_state(lua_texts_by_rel_path, all_global_tables=None, m
                 "code": orig_ln,
             })
 
+        loaded_event_param_names = set()
+        for reg_item in registers:
+            if reg_item.get("file") != rel_path:
+                continue
+            c_params = []
+            if reg_item.get("cb_inline") is not None:
+                c_params = next(iter(reg_item["cb_inline"])) or []
+            else:
+                cb_k = reg_item.get("cb_expr", "")
+                t_def = func_defs.get(cb_k) or func_defs.get(cb_k.split(".")[-1].split(":")[-1])
+                if t_def:
+                    c_params = next(iter(t_def)) or []
+            if c_params:
+                ev_idx = 1 if c_params.__getitem__(0) == "self" else 0
+                if ev_idx < len(c_params):
+                    ev_p = c_params.__getitem__(ev_idx)
+                    if ev_p and ev_p != "_" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", ev_p):
+                        loaded_event_param_names.add(ev_p)
+
         for m in unreg_rx.finditer(clean_lua):
             args_raw, _ = _extract_balanced_call_args(clean_lua, m.end() - 1)
             if not args_raw:
                 continue
             args = _split_top_level_lua_args(args_raw)
-            if len(args) < 2 or args.__getitem__(1).strip() != "EVENT_ADD_ON_LOADED":
+            if len(args) < 2:
+                continue
+            ev_arg_unreg = args.__getitem__(1).strip()
+            if ev_arg_unreg != "EVENT_ADD_ON_LOADED" and ev_arg_unreg not in loaded_event_param_names:
                 continue
             ns_expr = args.__getitem__(0).strip()
             ln = clean_lua.count("\n", 0, m.start()) + 1
@@ -2956,8 +2978,65 @@ def _collect_world_name_aware_symbols(clean_code):
     return aware
 
 
+def _collect_addon_own_used_svs(addon_ctx, str_consts):
+    """Collects SavedVariables names declared in own manifests that are actively initialized/used in the addon."""
+    own_used = set()
+    manifest_svs = set((addon_ctx or {}).get("saved_variables") or ())
+    if not manifest_svs:
+        return own_used
+    for sym_val in (str_consts or {}).values():
+        if isinstance(sym_val, str) and sym_val in manifest_svs:
+            own_used.add(sym_val)
+    return own_used
+
+
+def _find_sv_ref_mutations_in_lua(clean_code, raw_lines, ref_exprs, direct_sv_name=None, scoped_local_spans=None):
+    """
+    Finds line numbers where any long-lived alias in ref_exprs (e.g. 'state.ntyMapSettings'),
+    direct_sv_name, or any scope-bound local variable (var_name, start_ln, end_ln) is mutated.
+    Returns sorted list of (line_no, orig_line).
+    """
+    code_no_str = strip_lua_strings_preserve_lines(clean_code)
+    lines = code_no_str.splitlines()
+    hits = {}
+    targets = {r.strip() for r in (ref_exprs or ()) if r and r.strip()}
+    if direct_sv_name:
+        targets.add(direct_sv_name)
+        targets.add(f'_G["{direct_sv_name}"]')
+        targets.add(f"_G['{direct_sv_name}']")
+
+    for ref in sorted(targets, key=len, reverse=True):
+        esc_r = re.escape(ref)
+        assign_rx = re.compile(
+            rf"(?<![A-Za-z0-9_.]){esc_r}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])+\s*=(?!=)"
+        )
+        tbl_mut_rx = re.compile(
+            rf"\btable\.(?:insert|remove|sort)\s*\(\s*{esc_r}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*[,)]"
+        )
+        for idx, line in enumerate(lines, 1):
+            if assign_rx.search(line) or tbl_mut_rx.search(line):
+                if idx not in hits:
+                    hits[idx] = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
+
+    for loc_var, s_ln, e_ln in (scoped_local_spans or ()):
+        esc_l = re.escape(loc_var)
+        assign_rx = re.compile(
+            rf"(?<![A-Za-z0-9_.]){esc_l}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])+\s*=(?!=)"
+        )
+        tbl_mut_rx = re.compile(
+            rf"\btable\.(?:insert|remove|sort)\s*\(\s*{esc_l}(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*[,)]"
+        )
+        for idx in range(max(1, s_ln), min(len(lines), e_ln) + 1):
+            line = lines.__getitem__(idx - 1)
+            if assign_rx.search(line) or tbl_mut_rx.search(line):
+                if idx not in hits:
+                    hits[idx] = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
+
+    return sorted(hits.items(), key=lambda it: next(iter(it)))
+
+
 def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, lua_suggestions):
-    """Validates ZO_SavedVars:New* usage, manifest SavedVariables matching, and server-aware GetWorldName() separation."""
+    """Validates ZO_SavedVars:New* usage, manifest SavedVariables matching, foreign SV mutations, and server separation."""
     clean_code = strip_lua_comments_preserve_lines(content)
     norm_fn = (file_name or "").replace("\\", "/")
     manifest_svs = _resolve_manifest_saved_variables_for_file(norm_fn, addon_ctx)
@@ -2971,6 +3050,22 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
         )
     )
     aware_syms = set((addon_ctx or {}).get("world_aware_symbols") or ()) | _collect_world_name_aware_symbols(clean_code)
+    dep_globals_map = (addon_ctx or {}).get("dep_globals_map") or {}
+    addon_has_own_sv = bool(manifest_svs) and bool(
+        _collect_addon_own_used_svs(addon_ctx, str_consts)
+        or any(re.search(r"\b" + re.escape(sv) + r"\b", clean_code) for sv in manifest_svs)
+    )
+
+    func_spans = []
+    for _fn_k, (_p, _b, s_ln, e_ln) in _extract_all_lua_function_defs(clean_code).items():
+        func_spans.append((s_ln, e_ln))
+
+    def _enclosing_span_for_line(target_ln):
+        best = (1, len(raw_lines))
+        for s_ln, e_ln in func_spans:
+            if s_ln <= target_ln <= e_ln and (e_ln - s_ln) <= (best.__getitem__(1) - best.__getitem__(0)):
+                best = (s_ln, e_ln)
+        return best
 
     sv_call_rx = re.compile(r"\bZO_SavedVars\s*:\s*(New[A-Za-z0-9_]*)\s*\(")
     sv_calls = []
@@ -2980,33 +3075,95 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
         args = _split_top_level_lua_args(args_raw) if args_raw is not None else []
         ln = clean_code.count("\n", 0, m.start()) + 1
         orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
-        sv_calls.append((ln, method_name, args, orig))
+        line_prefix = clean_code[:m.start()].rsplit("\n", 1).__getitem__(-1)
+        lhs_m = re.search(r"(local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*$", line_prefix)
+        assigned_lhs = lhs_m.group(2).strip() if lhs_m else ""
+        is_local_lhs = bool(lhs_m and lhs_m.group(1))
+        sv_calls.append((ln, method_name, args, orig, assigned_lhs, is_local_lhs))
 
     initialized_sv_tables = set()
-    for ln, method_name, args, orig in sv_calls:
-        if method_name.startswith("NewCharacter") and method_name != "NewCharacterIdSettings":
-            lua_issues.append(
-                f"SavedVariables::Old character names used instead rename-safe character Ids (line {ln}): (-- {orig})"
-            )
+    foreign_sv_refs = defaultdict(set)
+    foreign_sv_scoped_locals = defaultdict(list)
+    foreign_sv_new_calls = {}
 
+    for ln, method_name, args, orig, assigned_lhs, is_local_lhs in sv_calls:
+        resolved_sv = None
         if args:
             first_arg = next(iter(args)).strip()
             resolved_sv = _resolve_lua_string_expr(first_arg, str_consts)
-            if resolved_sv is not None:
-                initialized_sv_tables.add(resolved_sv)
-                if resolved_sv not in manifest_svs:
-                    lua_issues.append(
-                        f"SavedVariables::SV name does not match manifest (line {ln}): (-- {orig})"
+
+        is_foreign_sv = False
+        if resolved_sv is not None and resolved_sv not in manifest_svs:
+            is_known_external_sv = resolved_sv in dep_globals_map
+            if addon_has_own_sv or is_known_external_sv:
+                is_foreign_sv = True
+                foreign_sv_new_calls[resolved_sv] = (ln, orig)
+                if assigned_lhs:
+                    if is_local_lhs or "." not in assigned_lhs:
+                        s_ln, e_ln = _enclosing_span_for_line(ln)
+                        foreign_sv_scoped_locals[resolved_sv].append((assigned_lhs, s_ln, e_ln))
+                    else:
+                        foreign_sv_refs[resolved_sv].add(assigned_lhs)
+            else:
+                lua_issues.append(
+                    f"SavedVariables::SV name does not match manifest (line {ln}): (-- {orig})"
+                )
+        elif resolved_sv is not None:
+            initialized_sv_tables.add(resolved_sv)
+        if not is_foreign_sv:
+            if method_name.startswith("NewCharacter") and method_name != "NewCharacterIdSettings":
+                lua_issues.append(
+                    f"SavedVariables::Old character names used instead rename-safe character Ids (line {ln}): (-- {orig})"
+                )
+            if method_name == "NewAccountWide":
+                args_joined = ", ".join(args)
+                has_server_scope = any(
+                    re.search(r"\b" + re.escape(sym) + r"\b", args_joined) for sym in aware_syms
+                )
+                if not has_server_scope:
+                    lua_suggestions.append(
+                        f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
                     )
 
-        if method_name == "NewAccountWide":
-            args_joined = ", ".join(args)
-            has_server_scope = any(
-                re.search(r"\b" + re.escape(sym) + r"\b", args_joined) for sym in aware_syms
-            )
-            if not has_server_scope:
-                lua_suggestions.append(
-                    f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
+    alias_assign_rx = re.compile(r"(?:^|[;\n])\s*(local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=(?!=)\s*([A-Za-z_][A-Za-z0-9_.]*)\s*(?:$|;|\n)")
+    for f_sv in list(foreign_sv_new_calls.keys()):
+        refs = foreign_sv_refs[f_sv]
+        scoped_list = foreign_sv_scoped_locals[f_sv]
+        for _ in range(3):
+            added = False
+            for am in alias_assign_rx.finditer(clean_code):
+                is_loc_a = bool(am.group(1))
+                dst_ref, src_ref = am.group(2).strip(), am.group(3).strip()
+                a_ln = clean_code.count("\n", 0, am.start()) + 1
+                src_in_scope = (src_ref in refs) or any(
+                    lv == src_ref and s_l <= a_ln <= e_l for lv, s_l, e_l in scoped_list
+                )
+                if not src_in_scope:
+                    continue
+                if is_loc_a or "." not in dst_ref:
+                    s_l, e_l = _enclosing_span_for_line(a_ln)
+                    entry = (dst_ref, s_l, e_l)
+                    if entry not in scoped_list:
+                        scoped_list.append(entry)
+                        added = True
+                elif dst_ref not in refs:
+                    refs.add(dst_ref)
+                    added = True
+            if not added:
+                break
+
+    for f_sv, (new_ln, new_orig) in foreign_sv_new_calls.items():
+        mut_hits = _find_sv_ref_mutations_in_lua(
+            clean_code,
+            raw_lines,
+            foreign_sv_refs.get(f_sv),
+            direct_sv_name=f_sv,
+            scoped_local_spans=foreign_sv_scoped_locals.get(f_sv),
+        )
+        if mut_hits:
+            for m_ln, m_orig in mut_hits:
+                lua_issues.append(
+                    f"SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line {m_ln}): (-- {m_orig} [from {f_sv} @ line {new_ln}])"
                 )
 
     if not manifest_svs:
@@ -3032,6 +3189,100 @@ def _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_iss
             lua_suggestions.append(
                 f"SavedVariables::SV overwrites accross servers (maybe intended?) (line {ln}): (-- {orig})"
             )
+
+
+def _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, lua_issues):
+    """Flags direct mutations of another addon's global table or overrides of ZOs object methods."""
+    dep_globals_map = (addon_ctx or {}).get("dep_globals_map") or {}
+    own_tables = set((addon_ctx or {}).get("all_global_tables") or ())
+    own_svs = set((addon_ctx or {}).get("saved_variables") or ())
+    for mf in (addon_ctx or {}).get("root_addon_manifests") or []:
+        own_tables.add(os.path.splitext(os.path.basename(mf)).__getitem__(0))
+    for mf in (addon_ctx or {}).get("root_txt_manifests") or []:
+        own_tables.add(os.path.splitext(os.path.basename(mf)).__getitem__(0))
+
+    clean_code = strip_lua_comments_preserve_lines(content)
+    code_no_str = strip_lua_strings_preserve_lines(clean_code)
+    lines = code_no_str.splitlines()
+    file_locals = _collect_lua_local_identifiers(code_no_str)
+
+    zos_obj_locals = set()
+    zos_init_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)")
+    for zm in zos_init_rx.finditer(code_no_str):
+        lhs_z, rhs_z = zm.group(1), zm.group(2)
+        root_z = next(iter(rhs_z.split(".", 1)))
+        if root_z in ESOUI_RAM_DICTIONARY or root_z in ESOUI_UNDOCUMENTED_SET or root_z.startswith("ZO_"):
+            zos_obj_locals.add(lhs_z)
+
+    if zos_obj_locals:
+        zos_alt = "|".join(re.escape(z) for z in sorted(zos_obj_locals, key=len, reverse=True))
+        zos_fn_rx = re.compile(rf"\bfunction\s+({zos_alt})\s*[.:]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        zos_assign_fn_rx = re.compile(rf"(?<![A-Za-z0-9_.])({zos_alt})\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*function\s*\(")
+        for idx, line in enumerate(lines, 1):
+            m_zf = zos_fn_rx.search(line) or zos_assign_fn_rx.search(line)
+            if m_zf:
+                orig = raw_lines.__getitem__(idx - 1).strip() if (idx - 1) < len(raw_lines) else ""
+                lua_issues.append(
+                    f"Overriding global ESO function '{m_zf.group(1)}.{m_zf.group(2)}' (line {idx}): "
+                    f"Use ZO_PreHook / ZO_PostHook / SecurePostHook instead (-- {orig})"
+                )
+
+    external_globals = {
+        g for g in dep_globals_map.keys()
+        if g
+        and len(g) >= 3
+        and g not in own_tables
+        and g not in own_svs
+        and g not in file_locals
+        and g not in ESOUI_RAM_DICTIONARY
+        and g not in ESOUI_UNDOCUMENTED_SET
+        and g not in LUA_STD_LIBS
+        and g not in LUA_KEYWORDS
+    }
+    if not external_globals:
+        return
+
+    alias_to_ext = {}
+    alias_rx = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)\s*(?:$|;|\n)")
+    for am in alias_rx.finditer(code_no_str):
+        lhs_a, rhs_a = am.group(1), am.group(2)
+        root_rhs = next(iter(rhs_a.split(".", 1)))
+        if root_rhs in external_globals and lhs_a not in own_tables:
+            alias_to_ext[lhs_a] = root_rhs
+
+    tracked_roots = external_globals | set(alias_to_ext.keys())
+    if not tracked_roots:
+        return
+
+    roots_alt = "|".join(re.escape(r) for r in sorted(tracked_roots, key=len, reverse=True))
+    field_assign_rx = re.compile(
+        rf"(?<![A-Za-z0-9_.])({roots_alt})(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])+\s*=(?!=)"
+    )
+    func_override_rx = re.compile(
+        rf"\bfunction\s+({roots_alt})\s*[.:]\s*[A-Za-z_][A-Za-z0-9_]*\s*\("
+    )
+    g_bracket_assign_rx = re.compile(
+        r"""_G\s*\[\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\](?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|\s*\[[^\]]+\])*\s*=(?!=)"""
+    )
+
+    hit_lines = set()
+    for idx, line in enumerate(lines, 1):
+        for rx in (field_assign_rx, func_override_rx):
+            m = rx.search(line)
+            if m:
+                hit_lines.add(idx)
+                break
+        if idx not in hit_lines:
+            orig_ln = raw_lines.__getitem__(idx - 1) if (idx - 1) < len(raw_lines) else ""
+            gm = g_bracket_assign_rx.search(orig_ln)
+            if gm and gm.group(1) in external_globals:
+                hit_lines.add(idx)
+
+    for ln in sorted(hit_lines):
+        orig = raw_lines.__getitem__(ln - 1).strip() if (ln - 1) < len(raw_lines) else ""
+        lua_issues.append(
+            f"Other addon data changed - NEVER do that w/o asking the author first! (line {ln}): (-- {orig})"
+        )
 
 
 def _build_line_local_scopes(code_only):
@@ -3566,6 +3817,7 @@ def analyze_lua_file(file_name, content, active_extract_dir, addon_ctx):
     move_to_table_hits = []
     sv_suggestions = []
     _check_lua_saved_variables(file_name, content, raw_lines, addon_ctx, lua_issues, sv_suggestions)
+    _check_lua_other_addon_mutations(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_inventory_context_menu_hook(file_name, content, raw_lines, lua_issues)
     _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues)
     _check_lua_event_filters(content, raw_lines, sv_suggestions, addon_ctx=addon_ctx)

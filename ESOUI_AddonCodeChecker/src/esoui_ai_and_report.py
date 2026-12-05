@@ -1210,6 +1210,15 @@ def _parse_findings_into_report_data(rel_path, category, raw_result, report_data
                 report_data["critical"][category][rule_hdr].append((rel_norm, line_no, code_snip))
                 continue
 
+            if item_text.startswith("Other addon data changed - NEVER do that w/o asking the author first!"):
+                ln_m = re.search(r'\(line\s+(\d+)\)', item_text)
+                ln_no = ln_m.group(1) if ln_m else ""
+                c_m = re.search(r'\((--\s*.*)\)\s*$', item_text)
+                code_snip = re.sub(r'^--\s*', '', c_m.group(1).strip()) if c_m else ""
+                rule_hdr = "Other addon data changed - NEVER do that w/o asking the author first!"
+                report_data["critical"][category][rule_hdr].append((rel_norm, ln_no, code_snip))
+                continue
+
             if item_text.startswith("Multiple Global Addon Tables:"):
                 m_multi = re.search(r'\(([^()]+)\)\s*$', item_text)
                 tbl_detail = m_multi.group(1).strip() if m_multi else ""
@@ -1469,7 +1478,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
     out = [
         "Hi/Welcome! Please review the ESOUI upload rules & best practices (especially AI disclosure and credits):",
         f"{lb}url{rb}{ESOUI_UPLOAD_RULES_URL}{lb}/url{rb}",
-        "Below is an automated review of your archive highlighting items to look into — Changes are optional (unless upload rules are violated) but we kindly ask to review them to support our addon quality & compatibility efforts.",
+        "Below is an automated review of your archive highlighting items to look into — Changes are optional (unless upload rules are violated) but we kindly ask to review them to support our addon quality & compatibility efforts. Please report any false positives via PM, as I cannot monitor all addon comments for replies.",
         "",
         f'{lb}b{rb}{lb}u{rb}{lb}color="RoyalBlue"{rb}Addon check - report results{lb}/color{rb}{lb}/u{rb}{lb}/b{rb}',
         f"{lb}b{rb}TIMESTAMP{lb}/b{rb}:    {timestamp_str}",
@@ -1588,6 +1597,7 @@ def _build_bbcode_report_text(zip_name, timestamp_str, report_data, compact_bp=0
             if has_cat_sv:
                 out.append(f"{lb}u{rb}{lb}b{rb}SavedVariables{lb}/b{rb}{lb}/u{rb}")
                 sv_sub_order = [
+                    "SV of other addon changed - NEVER do that w/o asking the author first!",
                     "Old character names used instead rename-safe character Ids",
                     "SV name does not match manifest",
                     "SV overwrites accross servers (maybe intended?)",

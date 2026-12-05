@@ -2072,7 +2072,7 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 'local worldTag = GetWorldName():gsub(" Megaserver", "")\n'
                 'HWH.okAccount = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, worldTag, HWH.DEFAULTS)\n'
                 'HWH.badAccount = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, nil, HWH.DEFAULTS)\n'
-                'HWH.badChar = ZO_SavedVars:NewCharacterNameSettings("WrongManifest_SV", 1, nil, HWH.DEFAULTS)\n'
+                'HWH.badChar = ZO_SavedVars:NewCharacterNameSettings("HotheadsWeaveHelper_SV", 1, nil, HWH.DEFAULTS)\n'
                 "EVENT_MANAGER:RegisterForEvent('HWH', EVENT_COMBAT_EVENT,\n"
                 "    function(_, res, err, aName,\n"
                 "             tType, hVal)\n"
@@ -2124,7 +2124,16 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 res_sub = analyze_lua_file("HotheadsWeaveHelper/Libs/SubLib/SubLib.lua", sub_lua, tmp_dir, ctx)
 
             self.assertIn("SavedVariables::Old character names used instead rename-safe character Ids (line 5)", res_core)
-            self.assertIn("SavedVariables::SV name does not match manifest (line 5)", res_core)
+            wrong_sv_lua = (
+                "local HWH = { DEFAULTS = {} }\n"
+                'HWH.badChar = ZO_SavedVars:NewCharacterNameSettings("WrongManifest_SV", 1, nil, HWH.DEFAULTS)\n'
+            )
+            ctx_wrong_sv = {"has_bindings_xml": False, "xml_content": "", "saved_variables": {"HotheadsWeaveHelper_SV"}, "all_global_tables": {"HotheadsWeaveHelper"}}
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_wrong_sv = analyze_lua_file("HotheadsWeaveHelper/WrongSV.lua", wrong_sv_lua, tmp_dir, ctx_wrong_sv)
+            self.assertIn("SavedVariables::SV name does not match manifest (line 2)", res_wrong_sv)
             self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_core)
             self.assertNotIn("(line 3)", res_core)
             self.assertNotIn("aName", res_core)
@@ -2132,6 +2141,59 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertIn("Global Variable Pollution (missing 'local' for 'm3') (line 4)", res_vectors)
             self.assertIn("Global Variable Pollution (missing 'local' for 'm2') (line 8)", res_vectors)
             self.assertNotIn("SavedVariables::", res_sub)
+
+            foreign_read_lua = (
+                "local HWH = {}\n"
+                'HWH.sv = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, GetWorldName(), {})\n'
+                "local function ReadExt()\n"
+                '    local extVars = ZO_SavedVars:NewAccountWide("NO_THANK_YOU_VARS", 2)\n'
+                "    return extVars.ownedHouses\n"
+                "end\n"
+                "local function UnrelatedVars()\n"
+                "    local extVars = {}\n"
+                "    extVars.ownedHouses = 99\n"
+                "end\n"
+                "local panAndZoom = ZO_WorldMap_GetPanAndZoom()\n"
+                "function panAndZoom:ComputeMaxZoom() return 1 end\n"
+            )
+            foreign_write_lua = (
+                "local HWH = { state = {} }\n"
+                'HWH.sv = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, GetWorldName(), {})\n'
+                "local function InitExt()\n"
+                '    local extVars = ZO_SavedVars:NewAccountWide("NO_THANK_YOU_VARS", 2)\n'
+                "    HWH.state.ntyMapSettings = extVars\n"
+                "end\n"
+                "local function WriteExt()\n"
+                "    local aliasVars = HWH.state.ntyMapSettings\n"
+                "    aliasVars.ownedHouses = 2\n"
+                "end\n"
+                "OtherAddonGlobal.someSetting = false\n"
+            )
+            dep_ext = {
+                "NO_THANK_YOU_VARS": "/live/AddOns/NoThankYou/NoThankYou.txt:1",
+                "OtherAddonGlobal": "/live/AddOns/OtherAddon/OtherAddon.lua:1",
+                "panAndZoom": "/live/AddOns/SomeRandomAddon/Map.lua:1",
+            }
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch.dict(
+                esoui_ram_index.ESOUI_RAM_DICTIONARY,
+                {"ZO_WorldMap_GetPanAndZoom": "stub"},
+                clear=False,
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value=dep_ext):
+                ctx_f_read = collect_addon_context(tmp_dir)
+                res_f_read = analyze_lua_file("HotheadsWeaveHelper/ForeignRead.lua", foreign_read_lua, tmp_dir, ctx_f_read)
+                ctx_f_write = collect_addon_context(tmp_dir)
+                res_f_write = analyze_lua_file("HotheadsWeaveHelper/ForeignWrite.lua", foreign_write_lua, tmp_dir, ctx_f_write)
+
+            self.assertNotIn("SV name does not match manifest", res_f_read)
+            self.assertNotIn("SV overwrites accross servers", res_f_read)
+            self.assertNotIn("SV of other addon changed", res_f_read)
+            self.assertNotIn("Other addon data changed", res_f_read)
+            self.assertIn("Overriding global ESO function 'panAndZoom.ComputeMaxZoom' (line 12): Use ZO_PreHook / ZO_PostHook / SecurePostHook instead", res_f_read)
+            self.assertNotIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 4)", res_f_write)
+            self.assertIn("SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line 9)", res_f_write)
+            self.assertIn("Other addon data changed - NEVER do that w/o asking the author first! (line 11)", res_f_write)
 
             report_data = {
                 "zip_all_entries": ["HotheadsWeaveHelper/", "HotheadsWeaveHelper/HotheadsWeaveHelper.txt"],
@@ -2143,8 +2205,8 @@ class TestEsouiModularSmoke(unittest.TestCase):
                 "best_practices": defaultdict(list),
             }
             _parse_findings_into_report_data("HotheadsWeaveHelper/Core.lua", "lua", res_core, report_data)
+            _parse_findings_into_report_data("HotheadsWeaveHelper/WrongSV.lua", "lua", res_wrong_sv, report_data)
             _parse_findings_into_report_data("HotheadsWeaveHelper/Manual.lua", "lua", res_manual, report_data)
-
             with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".txt", encoding="utf-8") as tf:
                 tmp_rep = tf.name
             try:
