@@ -555,6 +555,42 @@ def build_esoui_index_once():
                 pass
 
         _XML_TEMPLATE_EXPANSION_MEMO.clear()
+
+        def _expand_template_suffixes(base_tpl_name, active_stack=None, depth=0):
+            if depth > 4:
+                return ()
+            if base_tpl_name in _XML_TEMPLATE_EXPANSION_MEMO:
+                return _XML_TEMPLATE_EXPANSION_MEMO[base_tpl_name]
+            if active_stack is None:
+                active_stack = set()
+            if base_tpl_name in active_stack:
+                return ()
+            entry = xml_template_children.get(base_tpl_name)
+            if not entry:
+                return ()
+            active_stack.add(base_tpl_name)
+            if isinstance(entry, dict):
+                result_suffixes = set(entry.get("children") or ())
+                for parent_tpl in (entry.get("parents") or ()):
+                    result_suffixes.update(_expand_template_suffixes(parent_tpl, active_stack, depth + 1))
+                for sub_prefix, sub_tpl in (entry.get("sub_inherits") or ()):
+                    if len(result_suffixes) >= 500:
+                        break
+                    for nested_sfx in _expand_template_suffixes(sub_tpl, active_stack, depth + 1):
+                        result_suffixes.add(f"{sub_prefix}{nested_sfx}")
+                        if len(result_suffixes) >= 500:
+                            break
+                frozen_res = tuple(result_suffixes)
+            else:
+                frozen_res = tuple(entry)
+            active_stack.remove(base_tpl_name)
+            _XML_TEMPLATE_EXPANSION_MEMO[base_tpl_name] = frozen_res
+            return frozen_res
+
+        expanded_templates_map = {
+            tpl_n: _expand_template_suffixes(tpl_n)
+            for tpl_n in list(xml_template_children.keys())
+        }
         t_phase = datetime.now()
 
         module_menu_bars = {}
@@ -593,9 +629,28 @@ def build_esoui_index_once():
                         if name_val.endswith("MenuBar") and name_val.startswith("ZO_"):
                             module_menu_bars.setdefault(feat_key, set()).add(name_val)
                 elif file.lower().endswith('.lua'):
-                    for v_ctrl, line_no in extract_virtual_controls_from_lua(full_content):
+                    for v_ctrl, line_no in extract_virtual_controls_from_lua(full_content, expanded_templates_map):
                         if v_ctrl not in ESOUI_RAM_DICTIONARY:
                             ESOUI_RAM_DICTIONARY[v_ctrl] = f"ESOUI Virtual Control ({rel_display}:{line_no})"
+                    for af_m in re.finditer(
+                        r"""\bZO_ActivityFinderTemplate_Manager\s*\.\s*Initialize\s*\(\s*[^,]+,\s*["']([A-Za-z_][A-Za-z0-9_]*)["']""",
+                        full_content,
+                    ):
+                        af_prefix = af_m.group(1)
+                        af_ln = full_content.count("\n", 0, af_m.start()) + 1
+                        for suffix_mode, tpl_candidate in (
+                            ("_Keyboard", "ZO_ActivityFinderTemplateTopLevel_Keyboard"),
+                            ("_Gamepad", "ZO_ActivityFinderTemplateTopLevel_Gamepad"),
+                        ):
+                            ctrl_root = f"{af_prefix}{suffix_mode}"
+                            if ctrl_root not in ESOUI_RAM_DICTIONARY:
+                                ESOUI_RAM_DICTIONARY[ctrl_root] = f"ESOUI ActivityFinder Control ({rel_display}:{af_ln})"
+                            child_suffixes = set(expanded_templates_map.get(tpl_candidate) or ())
+                            child_suffixes.add("ListSection")
+                            for c_sfx in child_suffixes:
+                                full_af_ctrl = f"{ctrl_root}{c_sfx}"
+                                if full_af_ctrl not in ESOUI_RAM_DICTIONARY:
+                                    ESOUI_RAM_DICTIONARY[full_af_ctrl] = f"ESOUI ActivityFinder Control ({rel_display}:{af_ln})"
                     for mb_lit in re.findall(r'\b(ZO_[A-Za-z0-9_]+MenuBar)\b', full_content):
                         module_menu_bars.setdefault(feat_key, set()).add(mb_lit)
 

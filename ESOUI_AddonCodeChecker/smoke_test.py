@@ -41,6 +41,31 @@ class TestEsouiModularSmoke(unittest.TestCase):
         self.assertIn("showthread.php?t=10790", esoui_config.ESOUI_UPLOAD_RULES_URL)
         self.assertIn("AddFilterForEvent#Filter_Types", esoui_config.ESOUI_WIKI_EVENT_FILTERS_URL)
 
+        with tempfile.TemporaryDirectory() as tmp_src_dir:
+            lfg_dir = os.path.join(tmp_src_dir, "ingame", "lfg")
+            os.makedirs(lfg_dir, exist_ok=True)
+            with open(os.path.join(lfg_dir, "activityfinder.xml"), "w", encoding="utf-8") as xf:
+                xf.write(
+                    '<GuiXml><Controls>'
+                    '<TopLevelControl name="ZO_ActivityFinderTemplateTopLevel_Keyboard" virtual="true">'
+                    '<Controls><Control name="$(parent)ListSection"/></Controls>'
+                    '</TopLevelControl>'
+                    '</Controls></GuiXml>\n'
+                )
+            with open(os.path.join(lfg_dir, "dungeonfinder_manager.lua"), "w", encoding="utf-8") as lf:
+                lf.write('ZO_ActivityFinderTemplate_Manager.Initialize(self, "ZO_DungeonFinder", categoryData, filterModeData)\n')
+
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", False), patch.object(
+                esoui_ram_index, "ESO_LIVE_SOURCE_DIR", tmp_src_dir
+            ), patch.object(esoui_ram_index, "ESO_API_DOC_FILE", ""), patch.object(
+                esoui_ram_index, "ESO_EXTRA_GLOBALS_FILE", ""
+            ), patch.object(esoui_ram_index, "ESO_UNDOCUMENTED_GLOBALS_FILE", ""), patch.dict(
+                esoui_ram_index.ESOUI_RAM_DICTIONARY, {}, clear=True
+            ):
+                esoui_ram_index.build_esoui_index_once()
+                self.assertIn("ZO_DungeonFinder_Keyboard", esoui_ram_index.ESOUI_RAM_DICTIONARY)
+                self.assertIn("ZO_DungeonFinder_KeyboardListSection", esoui_ram_index.ESOUI_RAM_DICTIONARY)
+
     def test_02_download_io_parsers(self):
         from src.esoui_download_io import (
             is_authorized_esoui_url,
@@ -1202,6 +1227,53 @@ class TestEsouiModularSmoke(unittest.TestCase):
             ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
                 res_eq = analyze_lua_file("HideFriendStatus/Equipment.lua", sub_mod_lua, tmp_dir, ctx_cg2)
             self.assertNotIn("Callbacks/Events not registered from EVENT_ADD_ON_LOADED", res_eq)
+
+            # Forward-declared local functions (local Foo; Foo = function()) + multi-hop EVENT_PLAYER_ACTIVATED across files
+            fwd_core_lua = (
+                'CommonWorksUI = CommonWorksUI or {}\n'
+                'local CW = CommonWorksUI\n'
+                'CW.name = "HideFriendStatus"\n'
+                'local EM = EVENT_MANAGER\n'
+                'local RegisterRuntimeEvents\n'
+                'local function OnPlayerActivated()\n'
+                '    RegisterRuntimeEvents()\n'
+                '    CW.UpdateMountedToggleSprint(IsMounted())\n'
+                'end\n'
+                'RegisterRuntimeEvents = function()\n'
+                '    EM:RegisterForEvent(CW.name, EVENT_QUEST_ADDED, function() end)\n'
+                '    HOUSING_EDITOR_STATE:RegisterCallback("HouseSettingsChanged", function() end)\n'
+                'end\n'
+                'local function OnAddOnLoaded(_, addonName)\n'
+                '    if addonName ~= CW.name then return end\n'
+                '    EM:UnregisterForEvent(CW.name, EVENT_ADD_ON_LOADED)\n'
+                '    EM:RegisterForEvent(CW.name, EVENT_PLAYER_ACTIVATED, OnPlayerActivated)\n'
+                'end\n'
+                'EM:RegisterForEvent(CW.name, EVENT_ADD_ON_LOADED, OnAddOnLoaded)\n'
+            )
+            fwd_qol_lua = (
+                'local CW = CommonWorksUI\n'
+                'local EM = EVENT_MANAGER\n'
+                'local UpdateMountSprintWatch\n'
+                'UpdateMountSprintWatch = function()\n'
+                '    EM:RegisterForEvent("Watch", EVENT_MOUNTED_STATE_CHANGED, function() end)\n'
+                'end\n'
+                'function CW.RestoreMountedToggleSprint()\n'
+                '    UpdateMountSprintWatch()\n'
+                'end\n'
+                'function CW.UpdateMountedToggleSprint(mounted)\n'
+                '    CW.RestoreMountedToggleSprint()\n'
+                'end\n'
+            )
+            for stale_fn in ("Events.lua", "Equipment.lua"):
+                stale_p = os.path.join(addon_dir, stale_fn)
+                if os.path.exists(stale_p):
+                    os.remove(stale_p)
+            with open(os.path.join(addon_dir, "HideFriendStatus.lua"), "w", encoding="utf-8") as f_cw1:
+                f_cw1.write(fwd_core_lua)
+            with open(os.path.join(addon_dir, "Equipment.lua"), "w", encoding="utf-8") as f_cw2:
+                f_cw2.write(fwd_qol_lua)
+            ctx_fwd = collect_addon_context(tmp_dir)
+            self.assertEqual((ctx_fwd.get("unreached_event_callbacks") or {}).get("events_callbacks"), {})
 
             # Non-library addon without EVENT_ADD_ON_LOADED must report 'EVENT_ADD_ON_LOADED missing'
             no_loaded_lua = "local x = 1\n"

@@ -1622,9 +1622,15 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
         else:
             res_fn = aliases.get(clean_e, clean_e)
             candidates.add(res_fn)
+            if rel_path:
+                candidates.add(f"{rel_path}::{res_fn}")
+                if res_fn != clean_e:
+                    candidates.add(f"{rel_path}::{clean_e}")
 
         expanded_cands = set(candidates)
         for c_item in list(candidates):
+            if "::" in c_item:
+                continue
             canon_c = _canonicalize_symbol(c_item)
             if canon_c:
                 expanded_cands.add(canon_c)
@@ -1636,9 +1642,10 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             alt_dot = cand.replace(":", ".")
             if alt_dot in func_nodes:
                 matched.add(alt_dot)
-            short_c = cand.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
-            if short_c in short_to_nodes and len(short_to_nodes[short_c]) == 1:
-                matched.update(short_to_nodes[short_c])
+            if "::" not in cand:
+                short_c = cand.rsplit(".", 1).__getitem__(-1).rsplit(":", 1).__getitem__(-1)
+                if short_c in short_to_nodes and len(short_to_nodes[short_c]) == 1:
+                    matched.update(short_to_nodes[short_c])
         return matched
 
     sub_table_alias_rx = re.compile(
