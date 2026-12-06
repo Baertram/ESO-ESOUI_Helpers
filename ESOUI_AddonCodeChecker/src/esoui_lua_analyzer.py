@@ -1830,8 +1830,7 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
             ln = clean_lua.count("\n", 0, sm_decl.start()) + 1
             all_slash_registrations.append((rel_path, ln, cmd_expr))
 
-    if not all_registrations and not all_slash_registrations:
-        return {}
+    has_any_regs = bool(all_registrations or all_slash_registrations)
 
     xml_combined = str((addon_ctx or {}).get("xml_content") or "")
     if xml_combined:
@@ -1926,8 +1925,9 @@ def _collect_unreached_event_callback_registrations(lua_texts_by_rel_path, all_g
                 unreached_slash_by_file[rel_path].append(entry_str)
 
     return {
-        "events_callbacks": dict(unreached_by_file),
-        "slash_commands": dict(unreached_slash_by_file),
+        "events_callbacks": dict(unreached_by_file) if has_any_regs else {},
+        "slash_commands": dict(unreached_slash_by_file) if has_any_regs else {},
+        "reachable_spans": {k: list(v) for k, v in reachable_spans_by_file.items()},
     }
 
 def _check_lua_addon_loaded_handling(file_name, content, raw_lines, addon_ctx, lua_issues):

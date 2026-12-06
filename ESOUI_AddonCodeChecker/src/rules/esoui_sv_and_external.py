@@ -13,6 +13,7 @@ from src.rules.esoui_lua_parser import (
     _collect_lua_local_identifiers,
     _extract_all_lua_function_defs,
     _extract_balanced_call_args,
+    _extract_lua_function_body_from_offset,
     _split_top_level_lua_args,
     strip_lua_comments_preserve_lines,
     strip_lua_strings_preserve_lines,
@@ -303,13 +304,30 @@ def _check_lua_saved_variables(
                     f"SavedVariables::SV of other addon changed - NEVER do that w/o asking the author first! (line {m_ln}): (-- {m_orig} [from {f_sv} @ line {new_ln}])"
                 )
 
+    unreached_info = (addon_ctx or {}).get("unreached_event_callbacks")
+    reachable_spans_map = (
+        unreached_info.get("reachable_spans")
+        if isinstance(unreached_info, dict) and "reachable_spans" in unreached_info
+        else None
+    )
+    all_func_spans = list(func_spans)
+    for m_anon in re.finditer(r"\bfunction\s*\(", clean_code):
+        _, anon_body = _extract_lua_function_body_from_offset(clean_code, m_anon.start())
+        s_ln = clean_code.count("\n", 0, m_anon.start()) + 1
+        e_ln = s_ln + anon_body.count("\n")
+        all_func_spans.append((s_ln, e_ln))
+
     for ln, method_name, args, orig, _lhs, _is_loc in sv_calls:
         first_arg = next(iter(args)).strip() if args else ""
         resolved_sv = resolve_string_expr_fn(first_arg, str_consts) if first_arg else None
-        if resolved_sv is None:
+        if resolved_sv is None or resolved_sv in foreign_sv_new_calls:
             continue
-        in_any_func = any(s_ln <= ln <= e_ln for s_ln, e_ln in func_spans)
-        if not in_any_func:
+        if reachable_spans_map is not None:
+            file_reachable = reachable_spans_map.get(norm_fn, ())
+            is_valid_sv_scope = any(s_ln <= ln <= e_ln for s_ln, e_ln in file_reachable)
+        else:
+            is_valid_sv_scope = any(s_ln <= ln <= e_ln for s_ln, e_ln in all_func_spans)
+        if not is_valid_sv_scope:
             lua_issues.append(
                 f"SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line {ln}): (-- {orig})"
             )

@@ -2202,6 +2202,27 @@ class TestEsouiModularSmoke(unittest.TestCase):
             self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_core)
             self.assertNotIn("SV overwrites accross servers (maybe intended?) (line 3)", res_core)
             self.assertIn("SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line 3)", res_core)
+            inline_loaded_lua = (
+                'local CW = { name = "HotheadsWeaveHelper", defaults = {} }\n'
+                'local EM = GetEventManager()\n'
+                'EM:RegisterForEvent(CW.name, EVENT_ADD_ON_LOADED, function(_, addOnName)\n'
+                '    if addOnName ~= CW.name then return end\n'
+                '    EM:UnregisterForEvent(CW.name, EVENT_ADD_ON_LOADED)\n'
+                '    CW.SavedVars = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, nil, CW.defaults, GetWorldName())\n'
+                'end)\n'
+                'local function UnreachedInit()\n'
+                '    CW.LateVars = ZO_SavedVars:NewAccountWide("HotheadsWeaveHelper_SV", 1, nil, CW.defaults, GetWorldName())\n'
+                'end\n'
+            )
+            with open(os.path.join(addon_dir, "InlineLoaded.lua"), "w", encoding="utf-8") as f_inl:
+                f_inl.write(inline_loaded_lua)
+            ctx_inl = collect_addon_context(tmp_dir)
+            with patch.object(esoui_ram_index, "ESOUI_INDEX_BUILT", True), patch(
+                "src.esoui_lua_analyzer._WIKI_EVENT_FILTER_SESSION_LOADED", True
+            ), patch("src.esoui_lua_analyzer.collect_dependency_globals", return_value={}):
+                res_inl = analyze_lua_file("HotheadsWeaveHelper/InlineLoaded.lua", inline_loaded_lua, tmp_dir, ctx_inl)
+            self.assertNotIn("SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line 6)", res_inl)
+            self.assertIn("SavedVariables::SV accessed/initialized outside EVENT_ADD_ON_LOADED (may still be nil) (line 9)", res_inl)
             self.assertNotIn("aName", res_core)
             self.assertIn("SavedVariables::SV overwrites accross servers (maybe intended?) (line 4)", res_manual)
             self.assertIn("Global Variable Pollution (missing 'local' for 'm3') (line 4)", res_vectors)
